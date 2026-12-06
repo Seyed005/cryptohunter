@@ -1,6 +1,4 @@
-import re
-
-from app.decoders.morse_decoder import REVERSE_MORSE
+from app.decoders.morse_decoder import REVERSE_MORSE, split_morse_words
 
 
 def detect_morse(text: str) -> bool:
@@ -14,11 +12,11 @@ def detect_morse(text: str) -> bool:
     if not text:
         return False
 
-    words = text.split(" / ")
+    words = split_morse_words(text)
+    if not words:
+        return False
 
-    for word in words:
-        codes = word.split()
-
+    for codes in words:
         if not codes:
             return False
 

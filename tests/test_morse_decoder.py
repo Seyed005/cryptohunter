@@ -31,6 +31,11 @@ def test_decode_morse_preserves_word_spacing():
     assert decode_morse(".... .. / - .... . .-. .") == "HI THERE"
 
 
+def test_decode_morse_slash_without_spaces():
+    assert decode_morse(".... ../ - .... . .-. .") == "HI THERE"
+    assert decode_morse(".... ../.-..") == "HI L"
+
+
 def test_empty_input():
     with pytest.raises(ValueError):
         decode_morse("")

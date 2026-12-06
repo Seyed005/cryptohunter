@@ -23,3 +23,7 @@ def test_detect_hex_as_base64():
 
 def test_detect_plain_text_as_base64():
     assert detect_base64("Hello") is False
+
+
+def test_detect_null_bytes_not_base64():
+    assert detect_base64("AAAA") is False

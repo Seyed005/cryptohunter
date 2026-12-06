@@ -59,3 +59,9 @@ def test_invalid_minimum_length(tmp_path):
 def test_directory_path(tmp_path):
     with pytest.raises(ValueError):
         extract_strings(str(tmp_path))
+
+
+def test_ignores_high_binary_bytes(tmp_path):
+    file_path = tmp_path / "binary.bin"
+    file_path.write_bytes(b"\xa1\xa2\xa3\xa4\xa5\x00CTF{clean}")
+    assert extract_strings(str(file_path)) == ["CTF{clean}"]

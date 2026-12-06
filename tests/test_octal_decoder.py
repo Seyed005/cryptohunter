@@ -33,6 +33,11 @@ def test_decode_ctf_text():
     assert decode_octal(encoded) == "CTF{octal}"
 
 
+def test_decode_mixed_two_and_three_digit_space_separated_octal():
+    encoded = "103 124 106 173 61 62 63 175"
+    assert decode_octal(encoded) == "CTF{123}"
+
+
 def test_invalid_decode():
     with pytest.raises(ValueError):
         decode_octal("128")

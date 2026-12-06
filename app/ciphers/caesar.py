@@ -1,3 +1,16 @@
+import string
+
+_UPPER = string.ascii_uppercase
+_LOWER = string.ascii_lowercase
+_CAESAR_TABLES = {
+    shift: str.maketrans(
+        _UPPER + _LOWER,
+        _UPPER[shift:] + _UPPER[:shift] + _LOWER[shift:] + _LOWER[:shift],
+    )
+    for shift in range(26)
+}
+
+
 def caesar(text: str, shift: int) -> str:
     """
     Encrypt or decrypt text using a Caesar cipher.
@@ -9,21 +22,7 @@ def caesar(text: str, shift: int) -> str:
     if not text:
         raise ValueError("Input cannot be empty.")
 
-    if not isinstance(shift, int):
+    if isinstance(shift, bool) or not isinstance(shift, int):
         raise TypeError("Shift must be an integer.")
 
-    result = []
-
-    for char in text:
-        if "A" <= char <= "Z":
-            shifted = (ord(char) - ord("A") + shift) % 26
-            result.append(chr(ord("A") + shifted))
-
-        elif "a" <= char <= "z":
-            shifted = (ord(char) - ord("a") + shift) % 26
-            result.append(chr(ord("a") + shifted))
-
-        else:
-            result.append(char)
-
-    return "".join(result)
+    return text.translate(_CAESAR_TABLES[shift % 26])

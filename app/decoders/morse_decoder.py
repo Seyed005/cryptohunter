@@ -51,9 +51,21 @@ MORSE_CODE = {
     '"': ".-..-.",
     "$": "...-..-",
     "@": ".--.-.",
+    "{": "-.--..",
+    "}": "-.--.-.",
 }
 
 REVERSE_MORSE = {code: char for char, code in MORSE_CODE.items()}
+
+
+def split_morse_words(text: str) -> list[list[str]]:
+    """Split Morse code text into words and character tokens."""
+    import re
+
+    normalized = text.strip().replace("|", " / ")
+    # Support '/', ' / ', or 2+ spaces as word separators.
+    raw_words = re.split(r"\s*/\s*|\s{2,}", normalized)
+    return [word.split() for word in raw_words if word.strip()]
 
 
 def decode_morse(text: str) -> str:
@@ -65,11 +77,13 @@ def decode_morse(text: str) -> str:
     if not text.strip():
         raise ValueError("Input cannot be empty.")
 
-    words = text.strip().split(" / ")
+    words = split_morse_words(text)
+    if not words:
+        raise ValueError("Input cannot be empty.")
+
     decoded_words = []
 
-    for word in words:
-        characters = word.split()
+    for characters in words:
         decoded = []
 
         for code in characters:

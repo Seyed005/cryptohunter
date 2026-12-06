@@ -63,3 +63,28 @@ def test_analyze_file_invalid_min_length(tmp_path):
 
     with pytest.raises(ValueError):
         analyze_file(str(file_path), min_length=0)
+
+
+def test_analyze_file_solves_hex_base64_rot13_chain(tmp_path):
+    import base64
+    from app.ciphers.rot13 import rot13
+
+    # CTF{layered} -> rot13 -> base64 -> hex
+    rot_flag = rot13("CTF{layered}").encode("ascii")
+    payload = base64.b64encode(rot_flag).decode("ascii").encode("ascii").hex()
+    file_path = tmp_path / "chain.txt"
+    file_path.write_text(payload, encoding="utf-8")
+
+    result = analyze_file(str(file_path))
+    assert "CTF{layered}" in result["flags_found"]
+
+
+def test_analyze_file_custom_flag_format(tmp_path):
+    import base64
+
+    payload = base64.b64encode(b"DUCTF{custom_format}").decode("ascii")
+    file_path = tmp_path / "custom.txt"
+    file_path.write_text(payload, encoding="utf-8")
+
+    result = analyze_file(str(file_path), flag_format="DUCTF")
+    assert "DUCTF{custom_format}" in result["flags_found"]

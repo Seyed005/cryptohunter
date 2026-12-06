@@ -44,3 +44,13 @@ def test_multiple_flags():
 def test_empty_input():
     assert find_flags("") == []
     assert contains_flag("") is False
+
+
+def test_prefixed_ctf_flag_not_truncated():
+    assert find_flags("picoCTF{full_flag}") == ["picoCTF{full_flag}"]
+
+
+def test_custom_flag_format():
+    assert find_flags("here is DUCTF{custom_prefix}", flag_format="DUCTF") == [
+        "DUCTF{custom_prefix}"
+    ]

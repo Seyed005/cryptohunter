@@ -15,3 +15,7 @@ def test_detect_empty_input():
 
 def test_detect_hex_as_base32():
     assert detect_base32("48656c6c6f") is False
+
+
+def test_detect_plain_word_not_base32():
+    assert detect_base32("password") is False
