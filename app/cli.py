@@ -1,14 +1,107 @@
 import argparse
 import json
+from pathlib import Path
 import sys
+import urllib.error
 
-from app.core.file_analyzer import analyze_file
+from app.attacks.bruteforce_attacks import (
+    bruteforce_hash,
+    bruteforce_weak_seed,
+    bruteforce_xor_key,
+)
+from app.attacks.ecc_attacks import ec_pohlig_hellman, ecdsa_nonce_reuse, smart_anomalous_attack
+from app.attacks.hash_attacks import identify_hash
+from app.attacks.hash_extension import hash_length_extend
+from app.attacks.lattice_attacks import coppersmith_rsa_stereotyped, solve_knapsack_lll
+from app.attacks.rsa_attacks import parse_pem_public_key, solve_rsa
+from app.attacks.web_attacks import analyze_jwt
+from app.core.challenge_solver import solve_challenge
+from app.core.file_analyzer import analyze_file, analyze_string
+from app.core.web_solver import crawl_web_url, solve_web_content, solve_web_url
+
+
+def _add_solver_options(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--max-depth",
+        type=int,
+        default=5,
+        help="Maximum decoding depth (default: 5).",
+    )
+    subparser.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Top candidates explored per layer in multi-path search (default: 3).",
+    )
+    subparser.add_argument(
+        "--max-nodes",
+        type=int,
+        default=100,
+        help="Maximum search nodes explored per string (default: 100).",
+    )
+    subparser.add_argument(
+        "--flag-format",
+        type=str,
+        default=None,
+        help="Optional custom flag prefix (e.g. picoCTF, DUCTF).",
+    )
+    subparser.add_argument(
+        "--no-ciphers",
+        action="store_true",
+        help="Disable classical cipher and XOR guessing.",
+    )
+    subparser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON.",
+    )
+
+
+def _print_item(item: dict) -> None:
+    print(f"Source: {item['source']}")
+
+    for candidate in item["analysis"]:
+        print(
+            f"  [{candidate['encoding']}] "
+            f"{candidate['output']!r} "
+            f"(score: {candidate['score']})"
+        )
+
+    for step in item["layers"]:
+        if step["encoding"] is not None:
+            print(
+                f"  Layer {step['depth'] + 1}: "
+                f"{step['encoding']} -> {step['output']!r}"
+            )
+
+    if item["flags"]:
+        print(f"  Flags: {', '.join(item['flags'])}")
+
+    print()
+
+
+def _load_wordlist(path_str: str | None, max_lines: int = 200_000) -> list[str] | None:
+    if not path_str:
+        return None
+    wp = Path(path_str)
+    with wp.open("r", encoding="utf-8", errors="ignore") as fp:
+        return [line.rstrip("\r\n") for _, line in zip(range(max_lines), fp)]
+
+
+def _print_flags_summary(flags: list[str]) -> None:
+    print("Discovered flags:")
+
+    if flags:
+        for flag in flags:
+            print(f"  {flag}")
+    else:
+        print("  None found")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="cryptohunter",
-        description="Analyze CTF challenge files for encoded strings and flags.",
+        description="Analyze CTF challenge strings and files for encodings, ciphers, and flags.",
     )
 
     subparsers = parser.add_subparsers(
@@ -20,7 +113,6 @@ def main() -> int:
         "analyze-file",
         help="Extract and analyze strings from a file.",
     )
-
     file_parser.add_argument("file_path")
     file_parser.add_argument(
         "--min-length",
@@ -28,17 +120,157 @@ def main() -> int:
         default=4,
         help="Minimum printable string length (default: 4).",
     )
-    file_parser.add_argument(
-        "--max-depth",
-        type=int,
-        default=5,
-        help="Maximum decoding depth (default: 5).",
+    _add_solver_options(file_parser)
+
+    solve_parser = subparsers.add_parser(
+        "solve",
+        help="Decode and solve a ciphertext string or stdin.",
     )
-    file_parser.add_argument(
-        "--json",
+    solve_parser.add_argument(
+        "text",
+        nargs="?",
+        help="Ciphertext string to solve (use '-' or --stdin to read from stdin).",
+    )
+    solve_parser.add_argument(
+        "--stdin",
         action="store_true",
-        help="Output machine-readable JSON.",
+        help="Read ciphertext from standard input.",
     )
+    _add_solver_options(solve_parser)
+
+    auto_parser = subparsers.add_parser(
+        "auto-solve",
+        help="Autonomously solve a challenge file or directory (RSA, PRNG, DLog, AES, hashes, encodings).",
+    )
+    auto_parser.add_argument("target", help="Challenge file or directory path.")
+    auto_parser.add_argument("--wordlist", default=None, help="Optional wordlist path for hash cracking.")
+    auto_parser.add_argument("--flag-format", default=None, help="Optional custom flag prefix.")
+    auto_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    rsa_parser = subparsers.add_parser(
+        "rsa",
+        help="Run automated RSA attacks on given parameters or PEM public key.",
+    )
+    rsa_parser.add_argument("--n", default=None, help="RSA modulus (decimal or 0x hex).")
+    rsa_parser.add_argument("--e", default="65537", help="Public exponent (default: 65537).")
+    rsa_parser.add_argument("--c", default=None, help="RSA ciphertext (decimal or 0x hex).")
+    rsa_parser.add_argument("--p", default=None, help="Prime factor p.")
+    rsa_parser.add_argument("--q", default=None, help="Prime factor q.")
+    rsa_parser.add_argument("--dp", default=None, help="CRT dp parameter.")
+    rsa_parser.add_argument("--dq", default=None, help="CRT dq parameter.")
+    rsa_parser.add_argument("--pem", default=None, help="Optional PEM public key path.")
+    rsa_parser.add_argument("--flag-format", default=None, help="Optional custom flag prefix.")
+    rsa_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    hash_parser = subparsers.add_parser(
+        "hash",
+        help="Identify and attempt to crack a hash.",
+    )
+    hash_parser.add_argument("value", help="Hash string.")
+    hash_parser.add_argument("--wordlist", default=None, help="Optional wordlist file path.")
+    hash_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    web_parser = subparsers.add_parser(
+        "web-solve",
+        help="Analyze a Web CTF URL or saved HTML/HTTP file for flags, JWTs, cookies, and encodings.",
+    )
+    web_parser.add_argument("target", help="http(s):// URL or local HTML/HTTP dump file.")
+    web_parser.add_argument("--wordlist", default=None, help="Optional wordlist path.")
+    web_parser.add_argument("--flag-format", default=None, help="Optional custom flag prefix.")
+    web_parser.add_argument("--timeout", type=float, default=8.0, help="HTTP request timeout in seconds.")
+    web_parser.add_argument("--crawl", action="store_true", help="Crawl same-origin links with session cookies.")
+    web_parser.add_argument("--max-pages", type=int, default=8, help="Max pages when --crawl is set.")
+    web_parser.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="Allow private/loopback/local CTF server IPs (blocked by default against SSRF).",
+    )
+    web_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    jwt_parser = subparsers.add_parser(
+        "jwt",
+        help="Decode a JWT, generate alg=none bypass, and crack weak HMAC secrets.",
+    )
+    jwt_parser.add_argument("token", help="JWT token string.")
+    jwt_parser.add_argument("--wordlist", default=None, help="Optional wordlist path.")
+    jwt_parser.add_argument("--brute-len", type=int, default=0, help="Optional brute-force max secret length.")
+    jwt_parser.add_argument("--charset", default="lower", help="Brute-force charset (digits, lower, alnum).")
+    jwt_parser.add_argument("--flag-format", default=None, help="Optional custom flag prefix.")
+    jwt_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    bf_parser = subparsers.add_parser(
+        "bruteforce",
+        help="Run fast brute-force attacks (salted/charset hash, short XOR key, weak Python seed).",
+    )
+    bf_parser.add_argument("--hash", dest="target_hash", default=None, help="Target hex hash.")
+    bf_parser.add_argument("--salt", default="", help="Optional salt for hash brute-forcing.")
+    bf_parser.add_argument("--salt-pos", default="both", choices=["prefix", "suffix", "both"])
+    bf_parser.add_argument("--charset", default=None, help="Charset name (digits, lower, alnum, hex) or literal.")
+    bf_parser.add_argument("--max-len", type=int, default=4, help="Maximum brute-force length (default: 4).")
+    bf_parser.add_argument("--wordlist", default=None, help="Optional wordlist path.")
+    bf_parser.add_argument("--no-rules", action="store_true", help="Disable wordlist rule mutations.")
+    bf_parser.add_argument("--xor-hex", default=None, help="Hex ciphertext for short-key XOR brute-force.")
+    bf_parser.add_argument("--xor-len", type=int, default=2, help="Max XOR key length (1..3).")
+    bf_parser.add_argument("--crib", default=None, help="Optional plaintext crib substring.")
+    bf_parser.add_argument("--seed-start", type=int, default=None, help="Start seed for weak random.seed search.")
+    bf_parser.add_argument("--seed-end", type=int, default=None, help="End seed for weak random.seed search.")
+    bf_parser.add_argument("--seed-ct-hex", default=None, help="Hex ciphertext encrypted by random.randbytes/randint.")
+    bf_parser.add_argument("--flag-format", default=None, help="Optional custom flag prefix.")
+    bf_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    ext_parser = subparsers.add_parser(
+        "hash-extend",
+        help="Perform a MD5/SHA1/SHA256 hash length extension attack.",
+    )
+    ext_parser.add_argument("--algo", required=True, choices=["md5", "sha1", "sha256"])
+    ext_parser.add_argument("--sig", required=True, help="Original hex signature.")
+    ext_parser.add_argument("--data", required=True, help="Original data string.")
+    ext_parser.add_argument("--append", required=True, help="Data to append.")
+    ext_parser.add_argument("--key-len", required=True, type=int, help="Secret key length in bytes.")
+    ext_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    ecc_parser = subparsers.add_parser(
+        "ecc",
+        help="Run ECC attacks (Smart anomalous curve, Pohlig-Hellman, ECDSA nonce reuse).",
+    )
+    ecc_parser.add_argument("--mode", required=True, choices=["smart", "pohlig", "ecdsa-reuse"])
+    ecc_parser.add_argument("--p", default=None, help="Curve prime p.")
+    ecc_parser.add_argument("--a", default=None, help="Curve coefficient a.")
+    ecc_parser.add_argument("--b", default=None, help="Curve coefficient b.")
+    ecc_parser.add_argument("--n", default=None, help="Subgroup / ECDSA order n.")
+    ecc_parser.add_argument("--gx", default=None)
+    ecc_parser.add_argument("--gy", default=None)
+    ecc_parser.add_argument("--qx", default=None)
+    ecc_parser.add_argument("--qy", default=None)
+    ecc_parser.add_argument("--r", default=None)
+    ecc_parser.add_argument("--s1", default=None)
+    ecc_parser.add_argument("--z1", default=None)
+    ecc_parser.add_argument("--s2", default=None)
+    ecc_parser.add_argument("--z2", default=None)
+    ecc_parser.add_argument("--json", action="store_true")
+
+    lat_parser = subparsers.add_parser(
+        "lattice",
+        help="Run LLL lattice attacks (Knapsack subset-sum, Coppersmith RSA stereotyped message).",
+    )
+    lat_parser.add_argument("--mode", required=True, choices=["knapsack", "coppersmith-rsa"])
+    lat_parser.add_argument("--weights", default=None, help="Comma-separated knapsack weights.")
+    lat_parser.add_argument("--target", default=None, help="Target sum for knapsack.")
+    lat_parser.add_argument("--n", default=None, help="RSA modulus.")
+    lat_parser.add_argument("--e", default="3", help="RSA public exponent (default: 3).")
+    lat_parser.add_argument("--c", default=None, help="RSA ciphertext.")
+    lat_parser.add_argument("--prefix", default=None, help="Known plaintext prefix.")
+    lat_parser.add_argument("--unknown-bytes", type=int, default=None, help="Number of unknown trailing bytes.")
+    lat_parser.add_argument("--flag-format", default=None)
+    lat_parser.add_argument("--json", action="store_true")
+
+    unpack_parser = subparsers.add_parser(
+        "unpack",
+        help="Unpack archives or image stego/metadata and run autonomous solver.",
+    )
+    unpack_parser.add_argument("target", help="Archive or image file path.")
+    unpack_parser.add_argument("--flag-format", default=None)
+    unpack_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
 
@@ -48,6 +280,10 @@ def main() -> int:
                 args.file_path,
                 min_length=args.min_length,
                 max_depth=args.max_depth,
+                top_k=args.top_k,
+                max_nodes=args.max_nodes,
+                include_ciphers=not args.no_ciphers,
+                flag_format=args.flag_format,
             )
         except (OSError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -62,35 +298,357 @@ def main() -> int:
         print()
 
         for item in result["results"]:
-            print(f"Source: {item['source']}")
+            _print_item(item)
 
-            for candidate in item["analysis"]:
-                print(
-                    f"  [{candidate['encoding']}] "
-                    f"{candidate['output']!r} "
-                    f"(score: {candidate['score']})"
-                )
+        _print_flags_summary(result["flags_found"])
+        return 0
 
-            for step in item["layers"]:
-                if step["encoding"] is not None:
-                    print(
-                        f"  Layer {step['depth'] + 1}: "
-                        f"{step['encoding']} -> {step['output']!r}"
-                    )
+    if args.command == "solve":
+        raw_text = args.text
+        if args.stdin or raw_text == "-":
+            raw_text = sys.stdin.read().strip()
 
-            if item["flags"]:
-                print(f"  Flags: {', '.join(item['flags'])}")
+        if not raw_text:
+            print("Error: Provide ciphertext text or use --stdin.", file=sys.stderr)
+            return 1
 
-            print()
+        try:
+            item = analyze_string(
+                raw_text,
+                max_depth=args.max_depth,
+                top_k=args.top_k,
+                max_nodes=args.max_nodes,
+                include_ciphers=not args.no_ciphers,
+                flag_format=args.flag_format,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
-        print("Discovered flags:")
+        if args.json:
+            print(json.dumps(item, indent=2, ensure_ascii=False))
+            return 0
 
-        if result["flags_found"]:
-            for flag in result["flags_found"]:
-                print(f"  {flag}")
+        _print_item(item)
+        _print_flags_summary(item["flags"])
+        return 0
+
+    if args.command == "auto-solve":
+        try:
+            result = solve_challenge(
+                args.target,
+                wordlist_path=args.wordlist,
+                flag_format=args.flag_format,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+            return 0
+
+        print(f"Target: {result['target']}")
+        print(f"Files scanned: {result['files_scanned']}")
+        print(f"Attacks run: {', '.join(result['attacks_run']) or 'none'}")
+        print(f"Parameters detected: {', '.join(result['parameters_detected']) or 'none'}")
+        print()
+
+        for sol in result["solutions"]:
+            print(f"[{sol.get('type', 'unknown')}] {sol}")
+
+        print()
+        _print_flags_summary(result["flags_found"])
+        return 0
+
+    if args.command == "rsa":
+        params: dict = {}
+        if args.pem:
+            try:
+                pem_text = Path(args.pem).read_text(encoding="utf-8")
+            except OSError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            parsed = parse_pem_public_key(pem_text)
+            if not parsed:
+                print("Error: Invalid PEM RSA public key.", file=sys.stderr)
+                return 1
+            params.update(parsed)
+
+        for key in ("n", "e", "c", "p", "q", "dp", "dq"):
+            raw = getattr(args, key)
+            if raw is not None:
+                try:
+                    params[key] = int(raw, 0)
+                except ValueError:
+                    print(f"Error: Invalid integer for --{key}: {raw}", file=sys.stderr)
+                    return 1
+
+        result = solve_rsa(params, flag_format=args.flag_format)
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+            return 0 if result.get("solved") else 1
+
+        if result.get("solved"):
+            print(f"Attack: {result['attack']}")
+            print(f"Plaintext: {result.get('plaintext')!r}")
+            print(f"Hex: {result.get('hex')}")
+            _print_flags_summary(result.get("flags", []))
+            return 0
+
+        print(f"Error: {result.get('error', 'RSA solve failed.')}", file=sys.stderr)
+        return 1
+
+    if args.command == "hash":
+        try:
+            wordlist = _load_wordlist(args.wordlist)
+        except OSError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        possible = identify_hash(args.value)
+        result = bruteforce_hash(args.value, wordlist=wordlist)
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+
+        print(f"Hash: {args.value}")
+        print(f"Possible types: {', '.join(possible) or 'unknown'}")
+        if result.get("cracked"):
+            print(f"Cracked ({result['algorithm']}): {result['plaintext']!r}")
         else:
-            print("  None found")
+            print("Cracked: No match in dictionary")
+        return 0
 
+    if args.command == "web-solve":
+        try:
+            wordlist = _load_wordlist(args.wordlist)
+        except OSError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        try:
+            if args.target.startswith(("http://", "https://")):
+                if args.crawl:
+                    result = crawl_web_url(
+                        args.target,
+                        max_pages=args.max_pages,
+                        timeout=args.timeout,
+                        wordlist=wordlist,
+                        flag_format=args.flag_format,
+                        allow_private=args.allow_private,
+                    )
+                else:
+                    result = solve_web_url(
+                        args.target,
+                        timeout=args.timeout,
+                        wordlist=wordlist,
+                        flag_format=args.flag_format,
+                        allow_private=args.allow_private,
+                    )
+            else:
+                body = Path(args.target).read_text(encoding="utf-8", errors="replace")
+                result = solve_web_content(
+                    body,
+                    wordlist=wordlist,
+                    flag_format=args.flag_format,
+                )
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+            return 0
+
+        print(f"Target: {args.target}")
+        if "pages_crawled" in result:
+            print(f"Pages crawled: {result['pages_crawled']}")
+        else:
+            print(f"Candidates analyzed: {result['candidates_analyzed']}")
+            print(f"JWTs found: {result['jwts_found']} | Flask cookies found: {result['flask_cookies_found']}")
+        _print_flags_summary(result["flags_found"])
+        return 0
+
+    if args.command == "jwt":
+        try:
+            wordlist = _load_wordlist(args.wordlist)
+        except OSError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        result = analyze_jwt(
+            args.token,
+            wordlist=wordlist,
+            brute_max_len=args.brute_len,
+            charset=args.charset,
+            flag_format=args.flag_format,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0 if result.get("valid") else 1
+
+        if not result.get("valid"):
+            print(f"Error: {result.get('error')}", file=sys.stderr)
+            return 1
+
+        print(f"Header: {result['header']}")
+        print(f"Payload: {result['payload']}")
+        print(f"alg=none token: {result['alg_none_token']}")
+        if result.get("cracked"):
+            print(f"Cracked secret: {result['secret']!r}")
+        _print_flags_summary(result.get("flags", []))
+        return 0
+
+    if args.command == "bruteforce":
+        try:
+            wordlist = _load_wordlist(args.wordlist)
+        except OSError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        try:
+            if args.target_hash:
+                result = bruteforce_hash(
+                    args.target_hash,
+                    wordlist=wordlist,
+                    charset=args.charset,
+                    max_len=args.max_len,
+                    salt=args.salt,
+                    salt_position=args.salt_pos,
+                    use_rules=not args.no_rules,
+                )
+            elif args.xor_hex:
+                ct_bytes = bytes.fromhex(args.xor_hex.strip())
+                hits = bruteforce_xor_key(
+                    ct_bytes,
+                    max_key_len=args.xor_len,
+                    charset=args.charset or "alnum",
+                    crib=args.crib.encode("utf-8") if args.crib else None,
+                    flag_format=args.flag_format,
+                )
+                result = {"hits": hits, "solved": bool(hits)}
+            elif args.seed_start is not None and args.seed_end is not None and args.seed_ct_hex:
+                ct_bytes = bytes.fromhex(args.seed_ct_hex.strip())
+                hit = bruteforce_weak_seed(
+                    args.seed_start,
+                    args.seed_end,
+                    ciphertext=ct_bytes,
+                    flag_format=args.flag_format,
+                )
+                result = hit or {"solved": False}
+            else:
+                print("Error: Specify --hash, --xor-hex, or --seed-start/--seed-end/--seed-ct-hex.", file=sys.stderr)
+                return 1
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+        return 0
+
+    if args.command == "hash-extend":
+        try:
+            result = hash_length_extend(
+                args.algo,
+                args.sig,
+                args.data.encode("utf-8"),
+                args.append.encode("utf-8"),
+                args.key_len,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+            return 0
+
+        print(f"Algorithm: {result['algorithm']}")
+        print(f"Forged signature: {result['forged_signature']}")
+        print(f"Forged data (hex): {result['forged_data_hex']}")
+        return 0
+
+    if args.command == "ecc":
+        def _int_arg(name: str) -> int | None:
+            raw = getattr(args, name)
+            return int(raw, 0) if raw is not None else None
+
+        try:
+            if args.mode == "ecdsa-reuse":
+                vals = {k: _int_arg(k) for k in ("n", "r", "s1", "z1", "s2", "z2")}
+                if any(v is None for v in vals.values()):
+                    print("Error: ecdsa-reuse requires --n --r --s1 --z1 --s2 --z2.", file=sys.stderr)
+                    return 1
+                res = ecdsa_nonce_reuse(**vals) or {"solved": False}
+            else:
+                p, a = _int_arg("p"), _int_arg("a")
+                gx, gy, qx, qy = _int_arg("gx"), _int_arg("gy"), _int_arg("qx"), _int_arg("qy")
+                if None in (p, a, gx, gy, qx, qy):
+                    print("Error: Missing curve/point parameters.", file=sys.stderr)
+                    return 1
+                if args.mode == "smart":
+                    b = _int_arg("b")
+                    if b is None:
+                        print("Error: smart mode requires --b.", file=sys.stderr)
+                        return 1
+                    k = smart_anomalous_attack((gx, gy), (qx, qy), a, b, p)
+                else:
+                    n = _int_arg("n")
+                    if n is None:
+                        print("Error: pohlig mode requires --n (curve order).", file=sys.stderr)
+                        return 1
+                    k = ec_pohlig_hellman((gx, gy), (qx, qy), a, p, n)
+                res = {"solved": k is not None, "k": k}
+        except ValueError as exc:
+            print(f"Error: Invalid integer parameter: {exc}", file=sys.stderr)
+            return 1
+
+        print(json.dumps(res, indent=2, default=str))
+        return 0 if res.get("solved") else 1
+
+    if args.command == "lattice":
+        try:
+            if args.mode == "knapsack":
+                if not args.weights or not args.target:
+                    print("Error: knapsack requires --weights and --target.", file=sys.stderr)
+                    return 1
+                w = [int(x.strip(), 0) for x in args.weights.split(",") if x.strip()]
+                res = solve_knapsack_lll(w, int(args.target, 0), flag_format=args.flag_format) or {"solved": False}
+            else:
+                if not (args.n and args.c and args.prefix is not None and args.unknown_bytes):
+                    print("Error: coppersmith-rsa requires --n --c --prefix --unknown-bytes.", file=sys.stderr)
+                    return 1
+                res = coppersmith_rsa_stereotyped(
+                    int(args.n, 0),
+                    int(args.e, 0),
+                    int(args.c, 0),
+                    args.prefix.encode("utf-8"),
+                    args.unknown_bytes,
+                    flag_format=args.flag_format,
+                ) or {"solved": False}
+        except ValueError as exc:
+            print(f"Error: Invalid lattice parameter: {exc}", file=sys.stderr)
+            return 1
+
+        print(json.dumps(res, indent=2, default=str))
+        return 0 if res.get("solved") else 1
+
+    if args.command == "unpack":
+        try:
+            result = solve_challenge(args.target, flag_format=args.flag_format)
+        except (OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+            return 0
+
+        print(f"Target: {result['target']}")
+        print(f"Files scanned: {result['files_scanned']}")
+        print(f"Attacks run: {', '.join(result['attacks_run']) or 'none'}")
+        _print_flags_summary(result["flags_found"])
         return 0
 
     return 2
