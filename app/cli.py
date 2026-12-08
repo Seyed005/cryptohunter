@@ -18,6 +18,8 @@ from app.attacks.web_attacks import analyze_jwt
 from app.core.challenge_solver import solve_challenge
 from app.core.file_analyzer import analyze_file, analyze_string
 from app.core.web_solver import crawl_web_url, solve_web_content, solve_web_url
+from app.integrations.discovery import discover_tools
+from app.integrations.tool_catalog import TOOL_CATALOG
 
 
 def _add_solver_options(subparser: argparse.ArgumentParser) -> None:
@@ -271,6 +273,16 @@ def main() -> int:
     unpack_parser.add_argument("target", help="Archive or image file path.")
     unpack_parser.add_argument("--flag-format", default=None)
     unpack_parser.add_argument("--json", action="store_true")
+
+    tools_parser = subparsers.add_parser(
+        "tools",
+        help="Discover installed Kali security tools.",
+    )
+    tools_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON.",
+    )
 
     args = parser.parse_args()
 
@@ -649,6 +661,30 @@ def main() -> int:
         print(f"Files scanned: {result['files_scanned']}")
         print(f"Attacks run: {', '.join(result['attacks_run']) or 'none'}")
         _print_flags_summary(result["flags_found"])
+        return 0
+
+    if args.command == "tools":
+        results = discover_tools()
+        if args.json:
+            print(json.dumps(results, indent=2, ensure_ascii=False))
+            return 0
+
+        display_names = {
+            tool.name: tool.display_name or tool.name for tool in TOOL_CATALOG
+        }
+        name_width = max(
+            (len(display_names.get(item["name"], item["name"])) for item in results),
+            default=12,
+        )
+        available_count = sum(1 for item in results if item["available"])
+        print(f"Security tools: {available_count}/{len(results)} available")
+        print()
+        for item in results:
+            label = display_names.get(item["name"], item["name"])
+            if item["available"]:
+                print(f"[FOUND]   {label:<{name_width}}  {item['path']}")
+            else:
+                print(f"[MISSING] {label}")
         return 0
 
     return 2
