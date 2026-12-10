@@ -40,7 +40,14 @@ python cli.py hash-extend --algo sha256 --sig "..." --data "user=guest" --append
 python cli.py ecc --mode smart --p ... --a ... --b ... --gx ... --gy ... --qx ... --qy ...
 python cli.py lattice --mode coppersmith-rsa --n ... --e 3 --c ... --prefix "CTF{" --unknown-bytes 4
 python cli.py unpack challenge.zip
+python cli.py masscan 93.184.216.34 --scope 93.184.216.34/32 --objective "Authorized port inventory" --ports 80,443 --plan-only
 ```
+
+Masscan status: CryptoHunter currently creates bounded, non-authorizing plan previews, has an engagement-authorization data interface, Ed25519 signed-token verification interfaces, a strict inert `SOCK_SEQPACKET` client protocol, and a bounded plan-bound JSON parser. A test-only broker fixture exercises peer, signature, replay, audit, and isolation gates and never launches a process. Caller-provided `--scope` values are preview input, not an authorization record. The in-memory approval-claim store is test-only and is not durable. No production approval signer, durable replay store, socket server, privileged worker, audit sink, Bubblewrap launcher, namespace verifier, or cgroup supervisor is implemented. The client deliberately refuses to submit plans while executable, runtime, native capability, and broker policies remain unverified. Active Masscan execution remains disabled.
+
+The non-launching broker request validator reconstructs and fingerprints typed plan fields against a fixed root-owned policy file at `/etc/cryptohunter/masscan-broker-policy.json`; the signing verifier independently uses `/etc/cryptohunter/masscan-trust.json`. Neither protected file is installed by this repository, and absence or invalid permissions fail closed. These interfaces are not a substitute for the future broker's independent authorization and isolation checks.
+
+The governing broker design remains the separately approved root-owned systemd socket-activated broker. Before any active execution can be considered, that broker must authenticate `SOCK_SEQPACKET` peers, verify human-signed single-use authorization, claim approvals durably, construct and independently verify Bubblewrap mount isolation that masks `/etc/masscan/masscan.conf`, retain and verify host networking, pin executable/runtime identities, minimize and verify capabilities, write audit intent before launch, supervise the complete cgroup, and enforce the 100 packets/second ceiling. This repository change does not install or enable that infrastructure and does not establish isolation. A plan preview is not authorization, approval, or an executable command.
 
 ## Security Controls & Resource Limits
 - **No untrusted code execution**: `challenge_solver.py` parses `.py` challenges strictly via `ast.parse` constant/arithmetic evaluation (never `exec` or `eval`), enforcing a `65,536`-bit integer bit-length cap (`_MAX_AST_INT_BITS`) across literals, multiplication, and exponentiation (`0 <= exp <= 4096`) while rejecting boolean arithmetic.

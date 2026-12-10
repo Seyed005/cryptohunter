@@ -1,6 +1,7 @@
 import argparse
 import json
 from pathlib import Path
+import shlex
 import sys
 import urllib.error
 
@@ -19,6 +20,19 @@ from app.core.challenge_solver import solve_challenge
 from app.core.file_analyzer import analyze_file, analyze_string
 from app.core.web_solver import crawl_web_url, solve_web_content, solve_web_url
 from app.integrations.discovery import discover_tools
+from app.integrations.nmap_adapter import NmapApprovalRequest, run_nmap_scan
+from app.integrations.masscan_adapter import (
+    MasscanBrokerUnavailableError,
+    build_masscan_plan,
+    require_broker,
+)
+from app.integrations.safety import (
+    ApprovalRequiredError,
+    OutputLimitExceededError,
+    ScanCancelledError,
+    ScanTimeoutError,
+    UnsupportedPlatformError,
+)
 from app.integrations.tool_catalog import TOOL_CATALOG
 
 
@@ -98,6 +112,51 @@ def _print_flags_summary(flags: list[str]) -> None:
             print(f"  {flag}")
     else:
         print("  None found")
+
+
+def _prompt_nmap_approval(req: NmapApprovalRequest, *, json_mode: bool = False) -> bool:
+    if json_mode:
+        approval_data = {
+            "type": "nmap_approval_request",
+            "target": req.target,
+            "authorization_scope": list(req.allowed_scopes),
+            "allow_private": req.allow_private,
+            "resolved_ips": list(req.resolved_ips),
+            "pinned_targets": list(req.pinned_targets),
+            "profile": req.profile,
+            "ports": req.ports,
+            "timing": req.timing,
+            "timeout_seconds": req.timeout,
+            "max_output_bytes": req.max_output_bytes,
+            "expected_activity": req.expected_activity,
+            "commands": [list(command) for command in req.commands],
+        }
+        print(json.dumps(approval_data, ensure_ascii=False), file=sys.stderr)
+    else:
+        print("Nmap Scan Approval Required", file=sys.stderr)
+        print(f"  Target:             {req.target}", file=sys.stderr)
+        print(f"  Authorization scope: {', '.join(req.allowed_scopes)}", file=sys.stderr)
+        print(f"  Private targets:    {'allowed' if req.allow_private else 'disallowed'}", file=sys.stderr)
+        print(f"  Resolved IPs:       {', '.join(req.resolved_ips)}", file=sys.stderr)
+        print(f"  Pinned targets:     {', '.join(req.pinned_targets)}", file=sys.stderr)
+        print(f"  Profile:            {req.profile}", file=sys.stderr)
+        print(f"  Ports:              {req.ports or 'profile default'}", file=sys.stderr)
+        print(
+            f"  Timing:             {f'T{req.timing}' if req.timing is not None else 'default'}",
+            file=sys.stderr,
+        )
+        print(f"  Timeout:            {req.timeout:g}s total", file=sys.stderr)
+        print(f"  Output limit:       {req.max_output_bytes} bytes total", file=sys.stderr)
+        print(f"  Expected activity:  {req.expected_activity}", file=sys.stderr)
+        for index, command in enumerate(req.commands, start=1):
+            print(f"  Command {index}:         {shlex.join(command)}", file=sys.stderr)
+    sys.stderr.write("Proceed with Nmap scan? [y/N]: ")
+    sys.stderr.flush()
+    try:
+        answer = input()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 def main() -> int:
@@ -283,6 +342,69 @@ def main() -> int:
         action="store_true",
         help="Output machine-readable JSON.",
     )
+
+    nmap_parser = subparsers.add_parser(
+        "nmap",
+        help="Run a scope-validated, user-approved Nmap scan with XML parsing.",
+    )
+    nmap_parser.add_argument("target", help="Target IP, bounded CIDR, or hostname.")
+    nmap_parser.add_argument(
+        "--profile",
+        default="quick",
+        choices=["quick", "service", "ping"],
+        help="Restrictive Nmap scan profile (default: quick).",
+    )
+    nmap_parser.add_argument(
+        "--ports",
+        default=None,
+        help="Validated port list or range (e.g. 22,80,443 or 1-1024).",
+    )
+    nmap_parser.add_argument(
+        "--timing",
+        type=int,
+        default=None,
+        choices=[0, 1, 2, 3, 4],
+        help="Nmap timing template -T0..-T4.",
+    )
+    nmap_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Scan timeout in seconds (1..300, default: 60).",
+    )
+    nmap_parser.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="Allow private/loopback targets when explicitly covered by --scope.",
+    )
+    nmap_parser.add_argument(
+        "--scope",
+        action="append",
+        default=None,
+        help="Authorized target IP, CIDR, or hostname scope (repeatable).",
+    )
+    nmap_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON.",
+    )
+
+    masscan_parser = subparsers.add_parser(
+        "masscan",
+        help="Preview a bounded Masscan plan; scope input is not authorization and execution is disabled.",
+    )
+    masscan_parser.add_argument("targets", nargs="+", help="Explicit IP, bounded CIDR, or hostname targets.")
+    masscan_parser.add_argument("--scope", action="append", required=True, help="Matching authorization scope; repeatable.")
+    masscan_parser.add_argument("--objective", required=True, help="Explicit testing objective.")
+    masscan_parser.add_argument("--ports", required=True, help="Explicit TCP/UDP ports or ranges, e.g. 22,80-82.")
+    masscan_parser.add_argument("--protocol", choices=["tcp", "udp"], default="tcp")
+    masscan_parser.add_argument("--rate", type=int, default=100, help="Packet rate, 1..100 pps (default: 100).")
+    masscan_parser.add_argument("--timeout", type=float, default=60.0, help="Execution timeout, 1..300 seconds.")
+    masscan_parser.add_argument("--max-output-bytes", type=int, default=2_000_000)
+    masscan_parser.add_argument("--allow-private", action="store_true")
+    masscan_parser.add_argument("--interface", help="Optional validated network interface name.")
+    masscan_parser.add_argument("--plan-only", action="store_true", help="Display a validated plan; never scans.")
+    masscan_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
 
     args = parser.parse_args()
 
@@ -686,6 +808,127 @@ def main() -> int:
             else:
                 print(f"[MISSING] {label}")
         return 0
+
+    if args.command == "nmap":
+        try:
+            result = run_nmap_scan(
+                args.target,
+                profile=args.profile,
+                ports=args.ports,
+                timing=args.timing,
+                timeout=args.timeout,
+                allow_private=args.allow_private,
+                allowed_scopes=args.scope,
+                approval_callback=lambda req: _prompt_nmap_approval(req, json_mode=args.json),
+            )
+        except (
+            ApprovalRequiredError,
+            FileNotFoundError,
+            OutputLimitExceededError,
+            RuntimeError,
+            ScanTimeoutError,
+            ScanCancelledError,
+            UnsupportedPlatformError,
+            ValueError,
+        ) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("Nmap scan cancelled.", file=sys.stderr)
+            return 130
+
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+
+        scan = result["scan"]
+        summary = scan["summary"]
+        print(f"Nmap scan ({result['profile']}) -> {result['target']}")
+        print(
+            f"Hosts: {summary['hosts_up']}/{summary['hosts_total']} up "
+            f"(elapsed: {scan.get('elapsed') or 'n/a'}s)"
+        )
+        for host in scan["hosts"]:
+            addrs = ", ".join(a["addr"] for a in host["addresses"]) or "unknown"
+            print(f"\nHost: {addrs} [{host['status']}]")
+            for port in host["ports"]:
+                svc = port.get("service") or {}
+                svc_parts = [p for p in (svc.get("name"), svc.get("product"), svc.get("version")) if p]
+                svc_desc = " ".join(svc_parts)
+                line = f"  {port['port']}/{port['protocol']}  {port['state']}"
+                if svc_desc:
+                    line += f"  ({svc_desc})"
+                print(line)
+        return 0
+
+    if args.command == "masscan":
+        try:
+            plan = build_masscan_plan(
+                args.targets,
+                allowed_scopes=args.scope,
+                objective=args.objective,
+                ports=args.ports,
+                protocol=args.protocol,
+                rate_pps=args.rate,
+                timeout_seconds=args.timeout,
+                max_output_bytes=args.max_output_bytes,
+                allow_private=args.allow_private,
+                interface=args.interface,
+            )
+            require_broker()
+        except (FileNotFoundError, MasscanBrokerUnavailableError, ValueError) as exc:
+            if args.plan_only and isinstance(exc, MasscanBrokerUnavailableError):
+                plan_data = {
+                    "tool": "masscan",
+                    "version": plan.masscan_version,
+                    "executable": plan.masscan_path_preview,
+                    "executable_sha256": plan.masscan_sha256,
+                    "target_labels": list(plan.target_labels),
+                    "scope_preview_not_authorization": list(plan.authorized_scopes),
+                    "resolved_ips": list(plan.resolved_ips),
+                    "pinned_targets": list(plan.pinned_targets),
+                    "objective": plan.objective,
+                    "ports": plan.ports_spec,
+                    "protocol": args.protocol,
+                    "rate_pps": plan.rate_pps,
+                    "timeout_seconds": plan.timeout_seconds,
+                    "max_output_bytes": plan.max_output_bytes,
+                    "interface": plan.interface,
+                    "randomized_host_order": True,
+                    "broker_available": False,
+                    "execution": "not available; preview only",
+                    "preview_authority": "non-authorizing; no execution approval or broker request",
+                    "executable_identity_status": "preview hash only; execution identity unverified",
+                    "isolation_status": "not established",
+                    "masscan_argv_preview": list(plan.masscan_argv()),
+                    "plan_fingerprint": plan.fingerprint(),
+                }
+                if args.json:
+                    print(json.dumps(plan_data, indent=2, ensure_ascii=False))
+                else:
+                    print("Masscan plan preview (no scan will run)")
+                    print(f"  Tool:             Masscan {plan.masscan_version}")
+                    print(f"  Executable:       {plan.masscan_path_preview} (preview identity only)")
+                    print(f"  SHA-256 preview:  {plan.masscan_sha256}")
+                    print(f"  Target(s):        {', '.join(plan.target_labels)}")
+                    print(f"  Scope preview:    {', '.join(plan.authorized_scopes)} (not an authorization record)")
+                    print(f"  Resolved/pinned:  {', '.join(plan.pinned_targets)}")
+                    print(f"  Objective:        {plan.objective}")
+                    print(f"  Ports:            {plan.ports_spec}")
+                    print(f"  Rate:             {plan.rate_pps} pps (maximum policy: 100 pps)")
+                    print(f"  Timeout/output:   {plan.timeout_seconds:g}s / {plan.max_output_bytes} bytes")
+                    print("  Host order:       Masscan intrinsic randomization enabled")
+                    print("  Config isolation: not established; privileged broker unavailable")
+                    print(f"  Plan digest:      {plan.fingerprint()}")
+                    print(f"  Display argv:     {list(plan.masscan_argv())!r}")
+                    print("  Status:           NON-AUTHORIZING PREVIEW; not executable; no approval was requested")
+                return 0
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        # This checkout intentionally has no active broker implementation.
+        print("Error: active Masscan execution is disabled until the approved privileged broker is installed.", file=sys.stderr)
+        return 1
 
     return 2
 
