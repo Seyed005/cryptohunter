@@ -45,6 +45,13 @@ CAPABILITY_PROFILE_ID = "masscan-cap-net-raw-v1-unverified"
 OUTPUT_POLICY_ID = "masscan-json-v1-unverified"
 RUNTIME_MANIFEST_ID = "masscan-runtime-unverified"
 BROKER_IDENTITY_ID = "cryptohunter-masscan-broker-v1-unverified"
+# Display-only preview identity used when no Masscan binary is installed. It is
+# never a verified executable identity: version_source marks it unresolved and
+# execution_eligible stays False, so the broker can never accept it for launch.
+UNRESOLVED_VERSION_SOURCE = "preview_default_unresolved_binary"
+UNVERIFIED_VERSION_SOURCE = "preview_default_unverified_version"
+UNRESOLVED_MASSCAN_PATH = "/usr/bin/masscan"
+UNRESOLVED_MASSCAN_SHA256 = hashlib.sha256(b"cryptohunter-unresolved-masscan-preview-v1").hexdigest()
 SANDBOX_OUTPUT_PATH = "/run/cryptohunter-masscan/results.json"
 
 _PORT_RE = re.compile(r"^[0-9]{1,5}(?:-[0-9]{1,5})?(?:,[0-9]{1,5}(?:-[0-9]{1,5})?)*$")
@@ -271,7 +278,10 @@ class MasscanExecutionPlan:
             raise ValueError("Plan exceeds the port-count policy limit.")
         if self.target_port_pairs > MAX_TARGET_PORT_PAIRS:
             raise ValueError("Plan exceeds the target/port combination policy limit.")
-        if not isinstance(self.masscan_path_preview, str) or not os.path.isabs(self.masscan_path_preview):
+        if self.version_source == UNRESOLVED_VERSION_SOURCE:
+            if self.masscan_path_preview != UNRESOLVED_MASSCAN_PATH or self.masscan_sha256 != UNRESOLVED_MASSCAN_SHA256:
+                raise ValueError("Unresolved preview executable identity is invalid.")
+        elif not isinstance(self.masscan_path_preview, str) or not os.path.isabs(self.masscan_path_preview):
             raise ValueError("Preview executable path must be absolute.")
         if self.masscan_version != MASSCAN_VERSION or not all(isinstance(value, str) and value for value in (
             self.executable_manifest_id, self.runtime_manifest_id, self.mount_policy_id,
@@ -293,7 +303,9 @@ class MasscanExecutionPlan:
             raise ValueError("Plan requires targets and explicit ports.")
         if _CONTROL_RE.search(self.objective):
             raise ValueError("Objective contains terminal or control characters.")
-        if not self.masscan_sha256 or not re.fullmatch(r"[0-9a-f]{64}", self.masscan_sha256):
+        if self.version_source != UNRESOLVED_VERSION_SOURCE and (
+            not self.masscan_sha256 or not re.fullmatch(r"[0-9a-f]{64}", self.masscan_sha256)
+        ):
             raise ValueError("Masscan SHA-256 identity is invalid.")
 
     @property
@@ -499,8 +511,15 @@ def build_masscan_plan(
     version_status_path: str = "/var/lib/dpkg/status",
     which_fn: WhichLookup | None = None,
     resolver_fn: ResolverFn | None = None,
+    preview_unresolved: bool = False,
 ) -> MasscanExecutionPlan:
-    """Validate immutable snapshots and return a non-authorizing preview plan."""
+    """Validate immutable snapshots and return a non-authorizing preview plan.
+
+    ``preview_unresolved`` allows a display-only plan on a host where Masscan is
+    not installed: the executable identity is then an explicit unresolved
+    sentinel rather than a verified binary. Such a plan is never execution
+    eligible and must never be submitted to the broker.
+    """
     # Snapshot every caller-owned sequence before any validation or binding.
     target_snapshot = _snap_string_sequence(targets, "targets", required=True)
     scope_input = _snap_string_sequence(allowed_scopes, "allowed_scopes")
@@ -571,11 +590,14 @@ def build_masscan_plan(
         raise ValueError(f"At most {MAX_EXCLUSIONS} exclusions are allowed.")
 
     detected_version = _installed_dpkg_masscan_version(version_status_path) if version is None else version
+    version_from_metadata = detected_version is not None
     if detected_version is None:
-        raise ValueError("Unable to verify Masscan version from package metadata.")
+        if not preview_unresolved:
+            raise ValueError("Unable to verify Masscan version from package metadata.")
+        detected_version = MASSCAN_VERSION
     if detected_version != MASSCAN_VERSION:
         raise ValueError(f"Unsupported Masscan version {detected_version!r}.")
-    version_source = "injected_preview_value" if version is not None else "dpkg_metadata_not_binary_verified"
+
 
     validated: list[ValidatedTarget] = []
     for target in target_snapshot:
@@ -620,9 +642,20 @@ def build_masscan_plan(
 
     lookup = shutil.which if which_fn is None else which_fn
     executable = lookup("masscan")
-    if not executable:
+    if executable:
+        masscan_path, binary_sha256 = _validate_executable_preview(executable)
+    elif preview_unresolved:
+        masscan_path, binary_sha256 = UNRESOLVED_MASSCAN_PATH, UNRESOLVED_MASSCAN_SHA256
+    else:
         raise FileNotFoundError("Masscan executable not found in PATH.")
-    masscan_path, binary_sha256 = _validate_executable_preview(executable)
+    if version is not None:
+        version_source = "injected_preview_value"
+    elif version_from_metadata:
+        version_source = "dpkg_metadata_not_binary_verified"
+    elif masscan_path == UNRESOLVED_MASSCAN_PATH and binary_sha256 == UNRESOLVED_MASSCAN_SHA256:
+        version_source = UNRESOLVED_VERSION_SOURCE
+    else:
+        version_source = UNVERIFIED_VERSION_SOURCE
     selected = ["targets", "ports", "rate", "json_output", "randomized_order"]
     if interface is not None:
         selected.append("adapter")
@@ -702,4 +735,6 @@ __all__ = [
     "MasscanApprovalRequest", "MasscanBrokerUnavailableError", "MasscanCapability",
     "MasscanExecutionPlan", "MasscanPort", "build_masscan_plan", "capability_documented",
     "capability_supported", "parse_masscan_ports", "require_broker", "verify_plan_dns",
+    "UNRESOLVED_MASSCAN_PATH", "UNRESOLVED_MASSCAN_SHA256", "UNRESOLVED_VERSION_SOURCE",
+    "UNVERIFIED_VERSION_SOURCE",
 ]

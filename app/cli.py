@@ -22,6 +22,7 @@ from app.core.web_solver import crawl_web_url, solve_web_content, solve_web_url
 from app.integrations.discovery import discover_tools
 from app.integrations.nmap_adapter import NmapApprovalRequest, run_nmap_scan
 from app.integrations.masscan_adapter import (
+    UNRESOLVED_VERSION_SOURCE,
     MasscanBrokerUnavailableError,
     build_masscan_plan,
     require_broker,
@@ -874,6 +875,7 @@ def main() -> int:
                 max_output_bytes=args.max_output_bytes,
                 allow_private=args.allow_private,
                 interface=args.interface,
+                preview_unresolved=True,
             )
             require_broker()
         except (FileNotFoundError, MasscanBrokerUnavailableError, ValueError) as exc:
@@ -881,6 +883,7 @@ def main() -> int:
                 plan_data = {
                     "tool": "masscan",
                     "version": plan.masscan_version,
+                    "version_source": plan.version_source,
                     "executable": plan.masscan_path_preview,
                     "executable_sha256": plan.masscan_sha256,
                     "target_labels": list(plan.target_labels),
@@ -898,7 +901,11 @@ def main() -> int:
                     "broker_available": False,
                     "execution": "not available; preview only",
                     "preview_authority": "non-authorizing; no execution approval or broker request",
-                    "executable_identity_status": "preview hash only; execution identity unverified",
+                    "executable_identity_status": (
+                        "unresolved; no local Masscan binary was found, identity is a preview sentinel only"
+                        if plan.version_source == UNRESOLVED_VERSION_SOURCE
+                        else "preview hash only; execution identity unverified"
+                    ),
                     "isolation_status": "not established",
                     "masscan_argv_preview": list(plan.masscan_argv()),
                     "plan_fingerprint": plan.fingerprint(),
@@ -908,8 +915,12 @@ def main() -> int:
                 else:
                     print("Masscan plan preview (no scan will run)")
                     print(f"  Tool:             Masscan {plan.masscan_version}")
-                    print(f"  Executable:       {plan.masscan_path_preview} (preview identity only)")
-                    print(f"  SHA-256 preview:  {plan.masscan_sha256}")
+                    if plan.version_source == UNRESOLVED_VERSION_SOURCE:
+                        print(f"  Executable:       {plan.masscan_path_preview} (unresolved; no local Masscan binary)")
+                        print("  SHA-256 preview:  unresolved preview sentinel; no binary identity verified")
+                    else:
+                        print(f"  Executable:       {plan.masscan_path_preview} (preview identity only)")
+                        print(f"  SHA-256 preview:  {plan.masscan_sha256}")
                     print(f"  Target(s):        {', '.join(plan.target_labels)}")
                     print(f"  Scope preview:    {', '.join(plan.authorized_scopes)} (not an authorization record)")
                     print(f"  Resolved/pinned:  {', '.join(plan.pinned_targets)}")

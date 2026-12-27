@@ -10,6 +10,9 @@ from app.cli import main
 from app.integrations.masscan_adapter import (
     MASSCAN_CAPABILITIES,
     MAX_RATE_PPS,
+    UNRESOLVED_MASSCAN_SHA256,
+    UNRESOLVED_MASSCAN_PATH,
+    UNRESOLVED_VERSION_SOURCE,
     CapabilitySafety,
     MasscanBrokerUnavailableError,
     build_masscan_plan,
@@ -191,6 +194,42 @@ def test_plan_pins_numeric_targets_and_binds_all_policy_fields(fake_masscan):
     assert plan.fingerprint() == make_plan(fake_masscan).fingerprint()
     assert replace(plan, rate_pps=99).fingerprint() != plan.fingerprint()
     assert replace(plan, authorized_scopes=("93.184.216.0/24",)).fingerprint() != plan.fingerprint()
+
+
+def test_unresolved_preview_needs_no_local_binary_and_stays_non_executable():
+    plan = build_masscan_plan(
+        [PUBLIC_V4],
+        allowed_scopes=[PUBLIC_SCOPE],
+        objective="Authorized inventory of exposed web ports",
+        ports="80,443",
+        preview_unresolved=True,
+    )
+    assert plan.masscan_version == "1.3.2"
+    assert plan.version_source == UNRESOLVED_VERSION_SOURCE
+    assert plan.masscan_path_preview == UNRESOLVED_MASSCAN_PATH
+    assert plan.masscan_sha256 == UNRESOLVED_MASSCAN_SHA256
+    assert plan.execution_eligible is False
+    # The unresolved sentinel can never satisfy a protected broker manifest.
+    assert plan.executable_manifest_id.endswith(UNRESOLVED_MASSCAN_SHA256)
+
+
+def test_strict_plan_still_requires_package_metadata_and_binary():
+    with pytest.raises(ValueError, match="version"):
+        build_masscan_plan(
+            [PUBLIC_V4],
+            allowed_scopes=[PUBLIC_SCOPE],
+            objective="Authorized inventory of exposed web ports",
+            ports="80,443",
+        )
+    with pytest.raises(FileNotFoundError):
+        build_masscan_plan(
+            [PUBLIC_V4],
+            allowed_scopes=[PUBLIC_SCOPE],
+            objective="Authorized inventory of exposed web ports",
+            ports="80,443",
+            version="1.3.2",
+            which_fn=lambda _name: None,
+        )
 
 
 def test_plan_never_passes_hostname_to_masscan_and_rechecks_dns(fake_masscan):

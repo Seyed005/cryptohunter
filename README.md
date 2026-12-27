@@ -25,8 +25,10 @@ pip install -r requirements.txt
 ```
 *(Note: If using the system Python environment instead of `.venv`, ensure `sympy`, `cryptography`, `base58`, `Pillow`, and `pytest` are available in that interpreter.)*
 
-## CLI Usage (12 Subcommands)
+## CLI Usage (15 Subcommands)
 ```bash
+python cli.py tools
+python cli.py nmap 93.184.216.34 --scope 93.184.216.34/32 --profile quick
 python cli.py solve "5047537b75727979627d"
 python cli.py analyze-file challenge.bin --flag-format DUCTF --json
 python cli.py auto-solve ./challenge_dir/
@@ -42,6 +44,8 @@ python cli.py lattice --mode coppersmith-rsa --n ... --e 3 --c ... --prefix "CTF
 python cli.py unpack challenge.zip
 python cli.py masscan 93.184.216.34 --scope 93.184.216.34/32 --objective "Authorized port inventory" --ports 80,443 --plan-only
 ```
+
+Masscan `--plan-only` works on hosts without a local Masscan installation: the plan then carries an explicit unresolved executable/version sentinel (`version_source: preview_default_unresolved_binary`) and stays `execution_eligible: false`, so it can never be accepted by the future broker. Verifying a real install still requires the `masscan` package metadata and an executable in `PATH`.
 
 Masscan status: CryptoHunter currently creates bounded, non-authorizing plan previews, has an engagement-authorization data interface, Ed25519 signed-token verification interfaces, a strict inert `SOCK_SEQPACKET` client protocol, and a bounded plan-bound JSON parser. A test-only broker fixture exercises peer, signature, replay, audit, and isolation gates and never launches a process. Caller-provided `--scope` values are preview input, not an authorization record. The in-memory approval-claim store is test-only and is not durable. No production approval signer, durable replay store, socket server, privileged worker, audit sink, Bubblewrap launcher, namespace verifier, or cgroup supervisor is implemented. The client deliberately refuses to submit plans while executable, runtime, native capability, and broker policies remain unverified. Active Masscan execution remains disabled.
 
