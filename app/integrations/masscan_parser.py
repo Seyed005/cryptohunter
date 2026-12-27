@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import re
 from datetime import datetime
 from collections.abc import Sequence
 from typing import Any, Sequence
@@ -16,6 +17,12 @@ _MAX_NESTING = 64
 _VALID_STATES = {"open", "closed", "open|filtered", "filtered"}
 _HOST_FIELDS = {"ip", "timestamp", "ports"}
 _PORT_FIELDS = {"port", "proto", "status", "reason", "ttl"}
+_ISO8601_DATETIME_RE = re.compile(
+    r"^([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]"
+    r"([0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.([0-9]+))?"
+    r"(Z|z|[+-][0-9]{2}:?[0-9]{2})?\Z"
+)
 
 
 def parse_masscan_json(
@@ -201,7 +208,7 @@ def _validate_timestamp(value: object, record_index: int) -> str | int | float |
         raise ValueError(f"Masscan record {record_index} timestamp is invalid.")
     if isinstance(value, str):
         try:
-            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            datetime.fromisoformat(_normalize_iso8601_for_validation(value))
         except ValueError as exc:
             raise ValueError(f"Masscan record {record_index} timestamp is not valid ISO-8601.") from exc
     if isinstance(value, (int, float)) and value < 0:
@@ -209,6 +216,28 @@ def _validate_timestamp(value: object, record_index: int) -> str | int | float |
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError(f"Masscan record {record_index} timestamp must be finite.")
     return value
+
+
+def _normalize_iso8601_for_validation(value: str) -> str:
+    """Normalize ISO-8601 datetimes to microsecond/colon-offset form for Python 3.10+ validation."""
+    match = _ISO8601_DATETIME_RE.fullmatch(value)
+    if match is None:
+        raise ValueError("Timestamp must be a valid ISO-8601 datetime with seconds.")
+    date_part, time_part, fraction, tz = match.groups()
+    normalized = f"{date_part}T{time_part}"
+    if fraction is not None:
+        normalized += f".{fraction[:6].ljust(6, '0')}"
+    if tz is not None:
+        if tz in ("Z", "z"):
+            normalized += "+00:00"
+        else:
+            sign = tz[0]
+            offset_digits = tz[1:].replace(":", "")
+            hours, minutes = int(offset_digits[:2]), int(offset_digits[2:])
+            if hours > 23 or minutes > 59:
+                raise ValueError("Timezone offset out of range.")
+            normalized += f"{sign}{offset_digits[:2]}:{offset_digits[2:]}"
+    return normalized
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

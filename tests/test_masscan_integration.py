@@ -413,6 +413,56 @@ def test_parser_rejects_non_utf8_conflicting_duplicate_and_invalid_timestamps():
         parse_masscan_json("[]", **{**options, "approved_addresses": [PUBLIC_V4] * 257})
 
 
+def test_parser_timestamp_iso8601_compatibility_and_strict_rejection():
+    options = dict(
+        scan_id="id",
+        target=PUBLIC_V4,
+        authorization_id="approval",
+        approved_addresses=[PUBLIC_V4],
+        approved_ports=[("tcp", 80, 80)],
+    )
+    valid_timestamps = (
+        "2026-12-10T10:00:00.0000000+0000",
+        "2026-12-10T10:00:00.1234567+0000",
+        "2026-12-10T10:00:00.123456+00:00",
+        "2026-12-10T10:00:00",
+        "2026-12-10T10:00:00Z",
+        "2026-12-10t10:00:00.1234567z",
+        "2026-12-10T10:00:00-0530",
+        "2026-12-10T10:00:00+05:30",
+        "2026-12-10 10:00:00+0000",
+    )
+    for ts in valid_timestamps:
+        raw = json.dumps([{"ip": PUBLIC_V4, "timestamp": ts, "ports": [{"port": 80, "proto": "tcp", "status": "open"}]}])
+        parsed = parse_masscan_json(raw, **options)
+        assert parsed["observations"][0]["timestamp"] == ts
+
+    invalid_timestamps = (
+        "2026-02-30T10:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-12-10T25:00:00Z",
+        "2026-12-10T10:60:00Z",
+        "2026-12-10T10:00:60Z",
+        "2026-12-10T10:00:00+2500",
+        "2026-12-10T10:00:00+25:00",
+        "2026-12-10T10:00:00+0060",
+        "2026-12-10T10:00:00+00:60",
+        "2026-12-10T10:00:00+24:00",
+        "2026-12-10T10:00",
+        "2026-12-10T10:00Z",
+        "2026-12-10",
+        "2026-12-10T10:00:00.",
+        "2026-12-10T10:00:00Z+00:00",
+        "2026-12-10T10:00:00\n",
+        "not-a-timestamp",
+        "2026-12-10T10:00:00." + ("0" * 240) + "Z",
+    )
+    for bad_ts in invalid_timestamps:
+        raw = json.dumps([{"ip": PUBLIC_V4, "timestamp": bad_ts, "ports": []}])
+        with pytest.raises(ValueError, match="timestamp"):
+            parse_masscan_json(raw, **options)
+
+
 def test_plan_snapshots_mutable_sequences_and_fingerprint_binds_policy(fake_masscan):
     targets = [PUBLIC_V4]
     scopes = [PUBLIC_SCOPE]
