@@ -1,0 +1,219 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies in clean virtual environment
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+
+      - name: Masscan executable guard (no scanner installation required)
+        run: |
+          guard_dir="${RUNNER_TEMP}/ci-guard-bin"
+          guard_stub="${guard_dir}/masscan"
+          mkdir -p "${guard_dir}"
+          printf '%s\n' \
+            '#!/usr/bin/env sh' \
+            'echo "CI guard: direct masscan execution is prohibited" >&2' \
+            'exit 126' > "${guard_stub}"
+          chmod 0755 "${guard_stub}"
+
+          # Verify the inert stub blocks direct execution only within an isolated PATH
+          set +e
+          PATH="${guard_dir}:${PATH}" GUARD_STUB="${guard_stub}" sh -c '
+            resolved="$(command -v masscan)"
+            [ "${resolved}" = "${GUARD_STUB}" ] || exit 97
+            masscan --version
+          '
+          stub_rc=$?
+          set -e
+          if [ "${stub_rc}" -ne 126 ]; then
+            echo "Expected Masscan guard stub to exit 126, got ${stub_rc}" >&2
+            exit 1
+          fi
+
+          # Confirm ordinary tool discovery is not polluted by the guard stub and safeguards fail closed
+          GUARD_STUB="${guard_stub}" .venv/bin/python -c '
+          import os
+          import pytest
+          from app.integrations.discovery import discover_tools
+          from app.integrations.masscan_adapter import (
+              MasscanBrokerUnavailableError,
+              build_masscan_plan,
+              require_broker,
+          )
+          masscan_tool = next(t for t in discover_tools() if t["name"] == "masscan")
+          assert masscan_tool["path"] != os.environ["GUARD_STUB"], (
+              f"Guard stub leaked into ordinary PATH: {masscan_tool}"
+          )
+          with pytest.raises(MasscanBrokerUnavailableError):
+              require_broker()
+          with pytest.raises(FileNotFoundError):
+              build_masscan_plan(
+                  ["93.184.216.34"],
+                  allowed_scopes=["93.184.216.34/32"],
+                  objective="CI guard check",
+                  ports="80",
+                  which_fn=lambda _name: None,
+                  version="1.3.2",
+              )
+          '
+
+      - name: Compile Python bytecode
+        run: .venv/bin/python -m compileall -q app tests
+
+      - name: Check installed package consistency
+        run: .venv/bin/python -m pip check
+
+      - name: Run full pytest suite
+        id: pytest
+        env:
+          PY_VERSION: ${{ matrix.python-version }}
+        run: |
+          mkdir -p reports
+          .venv/bin/python -m pytest -v --junitxml="reports/junit-py${PY_VERSION}.xml"
+
+      - name: Publish test summary
+        if: always()
+        env:
+          JUNIT_PATH: reports/junit-py${{ matrix.python-version }}.xml
+          PY_VERSION: ${{ matrix.python-version }}
+          PYTEST_OUTCOME: ${{ steps.pytest.outcome }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          junit_path = Path(os.environ["JUNIT_PATH"])
+          py_version = os.environ["PY_VERSION"]
+          pytest_outcome = os.environ["PYTEST_OUTCOME"]
+          summary_file = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+          def write_summary(lines: list[str]) -> None:
+              with summary_file.open("a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+
+          if not junit_path.is_file() or junit_path.stat().st_size == 0:
+              write_summary([
+                  f"### Python {py_version} Test Results: FAIL",
+                  "",
+                  f"JUnit XML report missing or empty: `{junit_path}` (pytest outcome: `{pytest_outcome}`).",
+              ])
+              sys.exit(1)
+
+          try:
+              tree = ET.parse(junit_path)
+              root = tree.getroot()
+          except (ET.ParseError, OSError) as exc:
+              write_summary([
+                  f"### Python {py_version} Test Results: FAIL",
+                  "",
+                  f"Malformed JUnit XML `{junit_path}`: `{exc}` (pytest outcome: `{pytest_outcome}`).",
+              ])
+              sys.exit(1)
+
+          if root.tag == "testsuite":
+              suites = [root]
+          elif root.tag == "testsuites":
+              suites = root.findall(".//testsuite")
+          else:
+              write_summary([
+                  f"### Python {py_version} Test Results: FAIL",
+                  "",
+                  f"Unexpected JUnit XML root tag `<{root.tag}>` in `{junit_path}`.",
+              ])
+              sys.exit(1)
+
+          if not suites:
+              write_summary([
+                  f"### Python {py_version} Test Results: FAIL",
+                  "",
+                  f"No `<testsuite>` elements found in `{junit_path}`.",
+              ])
+              sys.exit(1)
+
+          try:
+              total = sum(int(s.attrib["tests"]) for s in suites)
+              failures = sum(int(s.attrib.get("failures", "0")) for s in suites)
+              errors = sum(int(s.attrib.get("errors", "0")) for s in suites)
+              skipped = sum(int(s.attrib.get("skipped", "0")) for s in suites)
+          except (KeyError, ValueError) as exc:
+              write_summary([
+                  f"### Python {py_version} Test Results: FAIL",
+                  "",
+                  f"Malformed JUnit suite counters in `{junit_path}`: `{exc}`.",
+              ])
+              sys.exit(1)
+
+          passed = total - failures - errors - skipped
+          ok = pytest_outcome == "success" and total > 0 and failures == 0 and errors == 0
+          status = "PASS" if ok else "FAIL"
+
+          lines = [
+              f"### Python {py_version} Test Results: {status}",
+              "",
+              "| Total | Passed | Failed | Errors | Skipped | Pytest Outcome |",
+              "| ---: | ---: | ---: | ---: | ---: | :--- |",
+              f"| {total} | {passed} | {failures} | {errors} | {skipped} | `{pytest_outcome}` |",
+          ]
+
+          failed_cases: list[str] = []
+          for tc in root.iter("testcase"):
+              fail_el = tc.find("failure")
+              err_el = tc.find("error")
+              if fail_el is not None or err_el is not None:
+                  classname = tc.attrib.get("classname", "")
+                  name = tc.attrib.get("name", "<unknown>")
+                  kind = "failure" if fail_el is not None else "error"
+                  failed_cases.append(f"- `{classname}::{name}` ({kind})")
+
+          if failed_cases:
+              lines.extend(["", "**Failed / Errored Tests:**", *failed_cases[:25]])
+              if len(failed_cases) > 25:
+                  lines.append(f"- ... and {len(failed_cases) - 25} more (see uploaded JUnit XML artifact)")
+
+          write_summary(lines)
+          if not ok:
+              sys.exit(1)
+          PY
+
+      - name: Upload JUnit test report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: junit-report-py${{ matrix.python-version }}
+          path: reports/junit-py${{ matrix.python-version }}.xml
+          if-no-files-found: error
+          retention-days: 14

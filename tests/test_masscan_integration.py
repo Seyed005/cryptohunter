@@ -430,6 +430,7 @@ def test_plan_snapshots_mutable_sequences_and_fingerprint_binds_policy(fake_mass
 
 def test_plan_is_display_only_and_cli_human_preview_discloses_that(monkeypatch, capsys, fake_masscan):
     monkeypatch.setattr("app.integrations.masscan_adapter._installed_dpkg_masscan_version", lambda *_a, **_k: "1.3.2")
+    monkeypatch.setattr("app.integrations.masscan_adapter.shutil.which", lambda _name: str(fake_masscan))
     monkeypatch.setattr("sys.argv", [
         "cryptohunter", "masscan", PUBLIC_V4, "--scope", PUBLIC_SCOPE,
         "--objective", "Inventory", "--ports", "80", "--plan-only",
@@ -794,11 +795,13 @@ def test_test_only_mock_broker_verifies_peer_signature_replay_audit_and_isolatio
     assert unavailable.process_launch_count == isolation_failure.process_launch_count == 0
 
 
-def test_cli_plan_only_displays_broker_blocker_without_spawning(monkeypatch, capsys):
+def test_cli_plan_only_displays_broker_blocker_without_spawning(monkeypatch, capsys, fake_masscan):
     def fail_popen(*_args, **_kwargs):
         raise AssertionError("plan-only must never invoke subprocesses")
 
     monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    monkeypatch.setattr("app.integrations.masscan_adapter._installed_dpkg_masscan_version", lambda *_a, **_k: "1.3.2")
+    monkeypatch.setattr("app.integrations.masscan_adapter.shutil.which", lambda _name: str(fake_masscan))
     monkeypatch.setattr(
         "sys.argv",
         [
@@ -813,7 +816,7 @@ def test_cli_plan_only_displays_broker_blocker_without_spawning(monkeypatch, cap
     assert payload["rate_pps"] == 100
 
 
-def test_cli_active_masscan_fails_before_approval_or_launch(monkeypatch, capsys):
+def test_cli_active_masscan_fails_before_approval_or_launch(monkeypatch, capsys, fake_masscan):
     launched = []
 
     def fail_popen(*_args, **_kwargs):
@@ -821,6 +824,8 @@ def test_cli_active_masscan_fails_before_approval_or_launch(monkeypatch, capsys)
         raise AssertionError("No Masscan subprocess may launch without broker")
 
     monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    monkeypatch.setattr("app.integrations.masscan_adapter._installed_dpkg_masscan_version", lambda *_a, **_k: "1.3.2")
+    monkeypatch.setattr("app.integrations.masscan_adapter.shutil.which", lambda _name: str(fake_masscan))
     monkeypatch.setattr("builtins.input", lambda: (_ for _ in ()).throw(AssertionError("No approval prompt")))
     monkeypatch.setattr(
         "sys.argv",
