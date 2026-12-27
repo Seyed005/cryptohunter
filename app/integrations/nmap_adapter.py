@@ -2,14 +2,18 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
+import os
+from pathlib import Path
 import re
 import shutil
 import threading
 import time
 from typing import Any
+import uuid
 
 from app.integrations.discovery import WhichLookup
 from app.integrations.nmap_parser import parse_nmap_xml
@@ -124,6 +128,21 @@ def validate_nmap_timing(timing: int) -> int:
     return timing
 
 
+def _validate_nmap_executable(executable: str) -> str:
+    """Validate that the Nmap executable path is absolute, traversal-free, and named nmap."""
+    if not isinstance(executable, str) or not executable or executable.strip() != executable:
+        raise ValueError("Invalid Nmap executable path.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in executable):
+        raise ValueError("Nmap executable path contains invalid control characters.")
+    if not os.path.isabs(executable):
+        raise ValueError("Nmap executable path must be absolute.")
+    if ".." in Path(executable).parts or os.path.basename(executable) != "nmap":
+        raise ValueError("Nmap executable path must point directly to an 'nmap' binary.")
+    if os.path.exists(executable) and (not os.path.isfile(executable) or not os.access(executable, os.X_OK)):
+        raise FileNotFoundError(f"Nmap executable is not an executable regular file: {executable}")
+    return executable
+
+
 def _build_family_command(
     executable: str,
     pinned_targets: Sequence[str],
@@ -134,8 +153,7 @@ def _build_family_command(
     timing: int | None = None,
 ) -> list[str]:
     """Build a strictly allowlisted Nmap argument array targeting pinned addresses."""
-    if not executable or "\x00" in executable:
-        raise ValueError("Invalid Nmap executable path.")
+    executable = _validate_nmap_executable(executable)
     if profile not in NMAP_PROFILES:
         allowed = ", ".join(sorted(NMAP_PROFILES))
         raise ValueError(f"Unsupported Nmap profile {profile!r}; allowed: {allowed}.")
@@ -239,6 +257,7 @@ def run_nmap_scan(
     executable = lookup("nmap")
     if not executable:
         raise FileNotFoundError("Nmap executable not found in PATH.")
+    executable = _validate_nmap_executable(executable)
 
     scope_snapshot = tuple(allowed_scopes or ())
     if not scope_snapshot:
@@ -298,37 +317,62 @@ def run_nmap_scan(
     deadline = time.monotonic() + float(timeout)
     total_output = 0
     parsed_scans: list[dict[str, Any]] = []
-    for command in commands:
+    raw_outputs: list[bytes] = []
+    for index, command in enumerate(commands):
         if cancellation_event is not None and cancellation_event.is_set():
-            raise ScanCancelledError("Nmap scan cancelled before the next address-family process launch.")
+            exc = ScanCancelledError("Nmap scan cancelled before the next address-family process launch.")
+            if parsed_scans:
+                setattr(exc, "partial_scan", _merge_nmap_scans(parsed_scans))
+            raise exc
         remaining_time = deadline - time.monotonic()
-        if remaining_time < 1.0:
-            raise ScanTimeoutError(f"Nmap scan exceeded total timeout of {timeout}s.")
+        if remaining_time < 0.01:
+            exc = ScanTimeoutError(f"Nmap scan exceeded total timeout of {timeout}s.")
+            if parsed_scans:
+                setattr(exc, "partial_scan", _merge_nmap_scans(parsed_scans))
+            raise exc
         remaining_output = int(max_output_bytes) - total_output
         if remaining_output < 1024:
-            raise OutputLimitExceededError(
+            exc = OutputLimitExceededError(
                 f"Nmap output reached limit ({max_output_bytes} bytes).",
                 captured_bytes=total_output,
             )
+            if parsed_scans:
+                setattr(exc, "partial_scan", _merge_nmap_scans(parsed_scans))
+            raise exc
         command_approval = _issue_execution_approval(
             command,
             timeout=remaining_time,
             max_output_bytes=remaining_output,
             context_digest=request_digest,
+            allow_subsecond=True,
         )
-        result = run_tool_command(
-            command,
-            timeout=remaining_time,
-            max_output_bytes=remaining_output,
-            approval=command_approval,
-            approval_context_digest=request_digest,
-            cancellation_event=cancellation_event,
-        )
+        try:
+            result = run_tool_command(
+                command,
+                timeout=remaining_time,
+                max_output_bytes=remaining_output,
+                approval=command_approval,
+                approval_context_digest=request_digest,
+                cancellation_event=cancellation_event,
+            )
+        except Exception as exc:
+            if parsed_scans:
+                setattr(exc, "partial_scan", _merge_nmap_scans(parsed_scans))
+            raise
         if result.returncode != 0:
             err_text = result.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"Nmap exited with code {result.returncode}: {err_text or 'scan failed'}")
+            exc = RuntimeError(f"Nmap exited with code {result.returncode}: {err_text or 'scan failed'}")
+            if parsed_scans:
+                setattr(exc, "partial_scan", _merge_nmap_scans(parsed_scans))
+            raise exc
         total_output += len(result.stdout) + len(result.stderr)
-        parsed_scans.append(parse_nmap_xml(result.stdout, max_bytes=remaining_output))
+        raw_outputs.append(result.stdout)
+        try:
+            parsed_scans.append(parse_nmap_xml(result.stdout, max_bytes=remaining_output))
+        except Exception as exc:
+            if parsed_scans:
+                setattr(exc, "partial_scan", _merge_nmap_scans(parsed_scans))
+            raise
 
     parsed = _merge_nmap_scans(parsed_scans)
     return {
@@ -343,6 +387,18 @@ def run_nmap_scan(
         "commands": commands,
         "returncode": result.returncode,
         "scan": parsed,
+        "provenance": {
+            "evidence_id": str(uuid.uuid4()),
+            "source_integration": "nmap_adapter",
+            "source_tool": "nmap",
+            "collection_timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "request_digest": request_digest,
+            "source_output_sha256": hashlib.sha256(b"\n".join(raw_outputs)).hexdigest(),
+            "command_outputs_sha256": [hashlib.sha256(raw).hexdigest() for raw in raw_outputs],
+            "collection_status": "completed",
+            "validation_status": "validated_against_approved_scope_and_dtd_guard",
+            "immutable_storage": False,
+        },
     }
 
 

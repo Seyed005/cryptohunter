@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from collections.abc import Sequence
 from typing import Any, Sequence
+import uuid
 
 _MAX_JSON_BYTES = 2_000_000
 _MAX_RECORDS = 65_536
@@ -177,6 +179,16 @@ def parse_masscan_json(
             "hosts_in_output": len(records),
             "unique_observations": len(observations),
             "open_ports": sum(item["state"] == "open" for item in observations),
+        },
+        "provenance": {
+            "evidence_id": str(uuid.uuid4()),
+            "source_integration": "masscan_parser",
+            "source_tool": "masscan",
+            "collection_timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source_output_sha256": hashlib.sha256(raw).hexdigest(),
+            "collection_status": "parsed",
+            "validation_status": "validated_against_approved_plan",
+            "immutable_storage": False,
         },
     }
 

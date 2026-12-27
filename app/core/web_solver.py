@@ -271,13 +271,21 @@ class _HTMLArtifactParser(HTMLParser):
             self.comments.append(cleaned)
 
 
+def _parse_html_artifacts(text: str) -> _HTMLArtifactParser:
+    """Parse HTML comments, hidden fields, and links safely from untrusted markup."""
+    parser = _HTMLArtifactParser()
+    if isinstance(text, str):
+        try:
+            parser.feed(text)
+            parser.close()
+        except (ValueError, TypeError, AssertionError):
+            pass
+    return parser
+
+
 def extract_web_candidates(text: str) -> list[str]:
     """Extract comments, hidden form values, query values, and encoded blobs from web content."""
-    parser = _HTMLArtifactParser()
-    try:
-        parser.feed(text)
-    except Exception:
-        pass
+    parser = _parse_html_artifacts(text)
 
     candidates: list[str] = []
     seen: set[str] = set()
@@ -546,11 +554,7 @@ def crawl_web_url(
 
         # Queue discovered same-origin links when the response body is textual.
         if not skipped_binary:
-            parser = _HTMLArtifactParser()
-            try:
-                parser.feed(body)
-            except Exception:
-                pass
+            parser = _parse_html_artifacts(body)
             for link in parser.links:
                 abs_url = urllib.parse.urljoin(url, link).split("#")[0]
                 p_link = urllib.parse.urlparse(abs_url)

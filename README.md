@@ -15,6 +15,7 @@ Modular Crypto & Web CTF analysis and multi-layer decoding toolkit.
   - `hash_attacks.py`, `hash_extension.py`, `bruteforce_attacks.py`, `web_attacks.py` (Hash ID, rule/charset/salted hash brute-force, MD5/SHA1/SHA256 length extension, JWT & Flask cookie cracking)
 - `app/core/` — Multi-path search (`multi_path_solver.py`), file/string pipelines (`file_analyzer.py`, `multi_layer_solver.py`, `pipeline.py`), AST-based challenge dispatcher (`challenge_solver.py`), and SSRF-guarded web solver/crawler (`web_solver.py`).
 - `app/extractors/` & `app/flagfinder/` — ASCII string extractor, safe archive/stego unpacker (`unpacker.py`), and configurable flag regex matcher.
+- `app/integrations/` — Unified registry (`registry.py`), catalog/discovery (`tool_catalog.py`, `discovery.py`), scope & execution safety (`safety.py`, `scope.py`, `base.py`), network recon (`nmap_adapter.py`, `rustscan_adapter.py`, `masscan_adapter.py`), web enumeration (`web_enum.py`), vulnerability assessment (`vuln_assessment.py`), controlled authentication auditing (`auth_audit.py`), and network/digital forensics (`forensics.py`).
 
 ## Installation & Virtual Environment Setup
 Runtime requires Python 3.10+ and the dependencies in `requirements.txt`:
@@ -25,7 +26,7 @@ pip install -r requirements.txt
 ```
 *(Note: If using the system Python environment instead of `.venv`, ensure `sympy`, `cryptography`, `base58`, `Pillow`, and `pytest` are available in that interpreter.)*
 
-## CLI Usage (12 Subcommands)
+## CLI Usage
 ```bash
 python cli.py solve "5047537b75727979627d"
 python cli.py analyze-file challenge.bin --flag-format DUCTF --json
@@ -40,8 +41,13 @@ python cli.py hash-extend --algo sha256 --sig "..." --data "user=guest" --append
 python cli.py ecc --mode smart --p ... --a ... --b ... --gx ... --gy ... --qx ... --qy ...
 python cli.py lattice --mode coppersmith-rsa --n ... --e 3 --c ... --prefix "CTF{" --unknown-bytes 4
 python cli.py unpack challenge.zip
+python cli.py tools --json
+python cli.py integrations --json
+python cli.py rustscan 127.0.0.1 --scope 127.0.0.1/32 --allow-private --plan-only --json
 python cli.py masscan 93.184.216.34 --scope 93.184.216.34/32 --objective "Authorized port inventory" --ports 80,443 --plan-only
 ```
+
+For full integration, authorization, execution safety, evidence provenance, and testing guides, see [SECURITY.md](SECURITY.md) and [`docs/`](docs/architecture.md).
 
 Masscan status: CryptoHunter currently creates bounded, non-authorizing plan previews, has an engagement-authorization data interface, Ed25519 signed-token verification interfaces, a strict inert `SOCK_SEQPACKET` client protocol, and a bounded plan-bound JSON parser. A test-only broker fixture exercises peer, signature, replay, audit, and isolation gates and never launches a process. Caller-provided `--scope` values are preview input, not an authorization record. The in-memory approval-claim store is test-only and is not durable. No production approval signer, durable replay store, socket server, privileged worker, audit sink, Bubblewrap launcher, namespace verifier, or cgroup supervisor is implemented. The client deliberately refuses to submit plans while executable, runtime, native capability, and broker policies remain unverified. Active Masscan execution remains disabled.
 

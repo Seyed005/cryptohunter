@@ -899,3 +899,15 @@ def test_real_tcp_client_secp256k1_and_all_12_cli_subcommands(tmp_path):
     )
     assert bad_proc.returncode == 1
     assert "Error:" in bad_proc.stderr
+
+
+def test_unpack_archive_cleans_temp_dir_on_corrupt_archive(tmp_path):
+    import tempfile
+
+    bad_gz = tmp_path / "corrupt.gz"
+    bad_gz.write_bytes(b"\x1f\x8b\x08\x00not_valid_gzip_payload")
+    before = set(Path(tempfile.gettempdir()).glob("cryptohunter_unpack_*"))
+    with pytest.raises(ValueError, match="Malformed or corrupted archive"):
+        unpack_archive(str(bad_gz))
+    after = set(Path(tempfile.gettempdir()).glob("cryptohunter_unpack_*"))
+    assert after - before == set()

@@ -21,6 +21,12 @@ from app.core.file_analyzer import analyze_file, analyze_string
 from app.core.web_solver import crawl_web_url, solve_web_content, solve_web_url
 from app.integrations.discovery import discover_tools
 from app.integrations.nmap_adapter import NmapApprovalRequest, run_nmap_scan
+from app.integrations.registry import list_integrations
+from app.integrations.rustscan_adapter import (
+    RustScanApprovalRequest,
+    build_rustscan_plan,
+    run_rustscan_scan,
+)
 from app.integrations.masscan_adapter import (
     MasscanBrokerUnavailableError,
     build_masscan_plan,
@@ -151,6 +157,48 @@ def _prompt_nmap_approval(req: NmapApprovalRequest, *, json_mode: bool = False) 
         for index, command in enumerate(req.commands, start=1):
             print(f"  Command {index}:         {shlex.join(command)}", file=sys.stderr)
     sys.stderr.write("Proceed with Nmap scan? [y/N]: ")
+    sys.stderr.flush()
+    try:
+        answer = input()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _prompt_rustscan_approval(req: RustScanApprovalRequest, *, json_mode: bool = False) -> bool:
+    if json_mode:
+        approval_data = {
+            "type": "rustscan_approval_request",
+            "target": req.target,
+            "authorization_scope": list(req.allowed_scopes),
+            "allow_private": req.allow_private,
+            "engagement_id": req.engagement_id,
+            "resolved_ips": list(req.resolved_ips),
+            "pinned_targets": list(req.pinned_targets),
+            "ports": req.ports,
+            "batch_size": req.batch_size,
+            "scan_timeout_ms": req.scan_timeout_ms,
+            "tries": req.tries,
+            "timeout_seconds": req.timeout,
+            "max_output_bytes": req.max_output_bytes,
+            "expected_activity": req.expected_activity,
+            "commands": [list(command) for command in req.commands],
+        }
+        print(json.dumps(approval_data, ensure_ascii=False), file=sys.stderr)
+    else:
+        print("RustScan Approval Required", file=sys.stderr)
+        print(f"  Target:             {req.target}", file=sys.stderr)
+        print(f"  Authorization scope: {', '.join(req.allowed_scopes)}", file=sys.stderr)
+        print(f"  Private targets:    {'allowed' if req.allow_private else 'disallowed'}", file=sys.stderr)
+        print(f"  Resolved IPs:       {', '.join(req.resolved_ips)}", file=sys.stderr)
+        print(f"  Pinned targets:     {', '.join(req.pinned_targets)}", file=sys.stderr)
+        print(f"  Ports:              {req.ports or 'default'}", file=sys.stderr)
+        print(f"  Batch / tries:      {req.batch_size} / {req.tries}", file=sys.stderr)
+        print(f"  Timeout:            {req.timeout:g}s total ({req.scan_timeout_ms}ms/socket)", file=sys.stderr)
+        print(f"  Expected activity:  {req.expected_activity}", file=sys.stderr)
+        for index, command in enumerate(req.commands, start=1):
+            print(f"  Command {index}:         {shlex.join(command)}", file=sys.stderr)
+    sys.stderr.write("Proceed with RustScan scan? [y/N]: ")
     sys.stderr.flush()
     try:
         answer = input()
@@ -343,6 +391,29 @@ def main() -> int:
         help="Output machine-readable JSON.",
     )
 
+    integrations_parser = subparsers.add_parser(
+        "integrations",
+        help="Inspect registered adapters, parsers, safety posture, and local availability.",
+    )
+    integrations_parser.add_argument(
+        "--category",
+        default=None,
+        choices=[
+            "network_recon",
+            "web_enum",
+            "vuln_assessment",
+            "auth_audit",
+            "network_analysis",
+            "digital_forensics",
+        ],
+        help="Filter integrations by category.",
+    )
+    integrations_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON.",
+    )
+
     nmap_parser = subparsers.add_parser(
         "nmap",
         help="Run a scope-validated, user-approved Nmap scan with XML parsing.",
@@ -405,6 +476,22 @@ def main() -> int:
     masscan_parser.add_argument("--interface", help="Optional validated network interface name.")
     masscan_parser.add_argument("--plan-only", action="store_true", help="Display a validated plan; never scans.")
     masscan_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    rustscan_parser = subparsers.add_parser(
+        "rustscan",
+        help="Run a scope-validated, explicitly approved RustScan greppable port discovery scan.",
+    )
+    rustscan_parser.add_argument("target", help="Single target IP, bounded CIDR, or hostname.")
+    rustscan_parser.add_argument("--scope", action="append", default=None, help="Authorized IP, CIDR, or hostname scope (repeatable).")
+    rustscan_parser.add_argument("--ports", default=None, help="Validated port list or range (e.g. 22,80,443 or 1-1024).")
+    rustscan_parser.add_argument("--batch-size", type=int, default=500, help="Concurrent port batch size (1..1000, default: 500).")
+    rustscan_parser.add_argument("--scan-timeout-ms", type=int, default=1500, help="Per-socket timeout in ms (100..5000, default: 1500).")
+    rustscan_parser.add_argument("--tries", type=int, default=1, help="Connection retries (1..3, default: 1).")
+    rustscan_parser.add_argument("--timeout", type=float, default=30.0, help="Total execution timeout in seconds (1..300, default: 30).")
+    rustscan_parser.add_argument("--engagement-id", default=None, help="Optional engagement identifier for evidence provenance.")
+    rustscan_parser.add_argument("--allow-private", action="store_true", help="Allow private/loopback targets when covered by --scope.")
+    rustscan_parser.add_argument("--plan-only", action="store_true", help="Display a validated plan without launching RustScan.")
+    rustscan_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
 
     args = parser.parse_args()
 
@@ -809,6 +896,21 @@ def main() -> int:
                 print(f"[MISSING] {label}")
         return 0
 
+    if args.command == "integrations":
+        items = list_integrations(category=args.category)
+        if args.json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Registered integrations: {len(items)}/19")
+        print()
+        for item in items:
+            avail = item["path"] if item["available"] else "missing"
+            print(
+                f"{item['display_name']:<16}  [{item['category']}]  "
+                f"{item['implementation_status']}  ({avail})"
+            )
+        return 0
+
     if args.command == "nmap":
         try:
             result = run_nmap_scan(
@@ -929,6 +1031,83 @@ def main() -> int:
         # This checkout intentionally has no active broker implementation.
         print("Error: active Masscan execution is disabled until the approved privileged broker is installed.", file=sys.stderr)
         return 1
+
+    if args.command == "rustscan":
+        try:
+            if args.plan_only:
+                req = build_rustscan_plan(
+                    args.target,
+                    ports=args.ports,
+                    batch_size=args.batch_size,
+                    scan_timeout_ms=args.scan_timeout_ms,
+                    tries=args.tries,
+                    timeout=args.timeout,
+                    allow_private=args.allow_private,
+                    allowed_scopes=args.scope,
+                    engagement_id=args.engagement_id,
+                )
+                plan_out = {
+                    "tool": "rustscan",
+                    "target": req.target,
+                    "authorization_scope": list(req.allowed_scopes),
+                    "allow_private": req.allow_private,
+                    "engagement_id": req.engagement_id,
+                    "resolved_ips": list(req.resolved_ips),
+                    "pinned_targets": list(req.pinned_targets),
+                    "ports": req.ports,
+                    "batch_size": req.batch_size,
+                    "scan_timeout_ms": req.scan_timeout_ms,
+                    "tries": req.tries,
+                    "timeout_seconds": req.timeout,
+                    "commands": [list(cmd) for cmd in req.commands],
+                    "plan_fingerprint": req.fingerprint(),
+                }
+                if args.json:
+                    print(json.dumps(plan_out, indent=2, ensure_ascii=False))
+                else:
+                    print(f"RustScan plan preview -> {req.target}")
+                    print(f"  Pinned targets: {', '.join(req.pinned_targets)}")
+                    print(f"  Plan digest:    {req.fingerprint()}")
+                return 0
+
+            result = run_rustscan_scan(
+                args.target,
+                ports=args.ports,
+                batch_size=args.batch_size,
+                scan_timeout_ms=args.scan_timeout_ms,
+                tries=args.tries,
+                timeout=args.timeout,
+                allow_private=args.allow_private,
+                allowed_scopes=args.scope,
+                engagement_id=args.engagement_id,
+                approval_callback=lambda req: _prompt_rustscan_approval(req, json_mode=args.json),
+            )
+        except (
+            ApprovalRequiredError,
+            FileNotFoundError,
+            OutputLimitExceededError,
+            RuntimeError,
+            ScanTimeoutError,
+            ScanCancelledError,
+            UnsupportedPlatformError,
+            ValueError,
+        ) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("RustScan scan cancelled.", file=sys.stderr)
+            return 130
+
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+
+        scan = result["scan"]
+        summary = scan["summary"]
+        print(f"RustScan -> {result['target']} ({summary['hosts_found']} hosts, {summary['unique_open_ports']} open ports)")
+        for host in scan["hosts"]:
+            print(f"  {host['address']}: {', '.join(str(p) for p in host['open_ports']) or 'none'}")
+        return 0
 
     return 2
 

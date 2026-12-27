@@ -13,16 +13,20 @@ import selectors
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
+import warnings
 from hashlib import sha256
 
 _MAX_CIDR_HOSTS = 256
 _MAX_SCAN_TIMEOUT = 300.0
 _MIN_SCAN_TIMEOUT = 1.0
+_MIN_REMAINING_TIMEOUT = 0.01
 _MAX_OUTPUT_BYTES = 2_000_000
 _MIN_OUTPUT_BYTES = 1024
 _POSIX_PROCESS_GROUPS = (os.name == "posix")
+_IPV4_MAPPED_V6_NET = ipaddress.IPv6Network("::ffff:0:0/96")
 
 _HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
@@ -84,6 +88,10 @@ class UnsupportedPlatformError(RuntimeError):
     """Raised when safe process-tree cleanup is unavailable on this platform."""
 
 
+class ProcessCleanupError(RuntimeError):
+    """Raised when a child process group could not be terminated or reaped cleanly."""
+
+
 @dataclass(frozen=True, slots=True)
 class ValidatedTarget:
     """Validated and scope-checked scan target with pinned execution targets."""
@@ -112,7 +120,10 @@ _EXECUTION_APPROVAL_ISSUER = object()
 class ExecutionApproval:
     """Single-use permission bound to one command and its execution limits."""
 
-    __slots__ = ("_argv_digest", "_timeout", "_max_output_bytes", "_context_digest", "_used", "_lock", "_issuer")
+    __slots__ = (
+        "_argv_digest", "_timeout", "_max_output_bytes", "_context_digest",
+        "_allow_subsecond", "_used", "_lock", "_issuer",
+    )
 
     def __init__(
         self,
@@ -122,6 +133,7 @@ class ExecutionApproval:
         max_output_bytes: int,
         context_digest: str,
         _issuer: object,
+        allow_subsecond: bool = False,
     ) -> None:
         if _issuer is not _EXECUTION_APPROVAL_ISSUER:
             raise TypeError("Execution approvals can only be issued after request approval.")
@@ -129,6 +141,7 @@ class ExecutionApproval:
         object.__setattr__(self, "_timeout", float(timeout))
         object.__setattr__(self, "_max_output_bytes", int(max_output_bytes))
         object.__setattr__(self, "_context_digest", context_digest)
+        object.__setattr__(self, "_allow_subsecond", bool(allow_subsecond))
         object.__setattr__(self, "_used", False)
         object.__setattr__(self, "_lock", threading.Lock())
         object.__setattr__(self, "_issuer", _issuer)
@@ -161,6 +174,7 @@ class ExecutionApproval:
                     and self._max_output_bytes == int(max_output_bytes)
                     and isinstance(self._context_digest, str)
                     and self._context_digest == context_digest
+                    and isinstance(self._allow_subsecond, bool)
                     and isinstance(self._used, bool)
                     and isinstance(self._lock, type(threading.Lock()))
                 )
@@ -181,6 +195,7 @@ def _issue_execution_approval(
     timeout: float,
     max_output_bytes: int,
     context_digest: str,
+    allow_subsecond: bool = False,
 ) -> ExecutionApproval:
     """Internal issuer used by an adapter only after its typed request is approved."""
     return ExecutionApproval(
@@ -189,6 +204,7 @@ def _issue_execution_approval(
         max_output_bytes=max_output_bytes,
         context_digest=context_digest,
         _issuer=_EXECUTION_APPROVAL_ISSUER,
+        allow_subsecond=allow_subsecond,
     )
 
 
@@ -285,8 +301,21 @@ def _ip_in_scope_nets(ip_obj: IPAddress, scope_nets: Sequence[IPNetwork]) -> boo
     return any(ip_obj.version == net.version and ip_obj in net for net in scope_nets)
 
 
+def _mapped_ipv4_network(net: IPNetwork) -> ipaddress.IPv4Network | None:
+    """Return the embedded IPv4Network if an IPv6 CIDR lies inside ::ffff:0:0/96."""
+    if net.version != 6 or net.prefixlen < 96 or not net.subnet_of(_IPV4_MAPPED_V6_NET):
+        return None
+    v4_start = int(net.network_address) & 0xFFFFFFFF
+    return ipaddress.IPv4Network((v4_start, net.prefixlen - 96), strict=False)
+
+
 def _net_in_scope_nets(net: IPNetwork, scope_nets: Sequence[IPNetwork]) -> bool:
-    return any(net.version == s.version and net.subnet_of(s) for s in scope_nets)
+    if any(net.version == s.version and net.subnet_of(s) for s in scope_nets):
+        return True
+    mapped = _mapped_ipv4_network(net)
+    if mapped is not None:
+        return any(s.version == 4 and mapped.subnet_of(s) for s in scope_nets)
+    return False
 
 
 def _validate_resolved_ips(
@@ -417,8 +446,24 @@ def validate_scan_target(
             )
 
         blocked_nets = _ALWAYS_BLOCKED_V4 if net.version == 4 else _ALWAYS_BLOCKED_V6
-        if _network_overlaps_any(net, blocked_nets):
+        if (
+            net.is_link_local
+            or net.is_multicast
+            or net.is_unspecified
+            or _network_overlaps_any(net, blocked_nets)
+        ):
             raise ValueError(f"Blocked CIDR target overlapping reserved/link-local/multicast range: {net}")
+
+        mapped_v4 = _mapped_ipv4_network(net)
+        if net.version == 6 and net.prefixlen < 96 and net.overlaps(_IPV4_MAPPED_V6_NET):
+            raise ValueError(f"Blocked CIDR target spanning IPv4-mapped reserved ranges: {net}")
+        if mapped_v4 is not None and (
+            mapped_v4.is_link_local
+            or mapped_v4.is_multicast
+            or mapped_v4.is_unspecified
+            or _network_overlaps_any(mapped_v4, _ALWAYS_BLOCKED_V4)
+        ):
+            raise ValueError(f"Blocked IPv4-mapped CIDR overlapping reserved/link-local/multicast range: {net}")
 
         priv_nets = _PRIVATE_OR_INTERNAL_V4 if net.version == 4 else _PRIVATE_OR_INTERNAL_V6
         is_private = (
@@ -427,10 +472,20 @@ def validate_scan_target(
             or net.is_loopback
             or net.is_reserved
             or _network_overlaps_any(net, priv_nets)
+            or (
+                mapped_v4 is not None
+                and (
+                    not mapped_v4.is_global
+                    or mapped_v4.is_private
+                    or mapped_v4.is_loopback
+                    or mapped_v4.is_reserved
+                    or _network_overlaps_any(mapped_v4, _PRIVATE_OR_INTERNAL_V4)
+                )
+            )
         )
 
         # Reject CIDRs that span both private/internal and public address space.
-        if is_private and net.is_global:
+        if is_private and (net.is_global or (mapped_v4 is not None and mapped_v4.is_global)):
             raise ValueError(f"Rejected mixed public and private CIDR target: {net}")
 
         if is_private:
@@ -512,10 +567,39 @@ def verify_pinned_target(
         )
 
 
-def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate the POSIX process group, escalating even if its leader exits."""
+def _sanitized_subprocess_env() -> dict[str, str]:
+    """Build a minimal environment so secrets and proxy variables do not leak to scanners."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LC_ALL": "C",
+        "LANG": "C",
+    }
+
+
+def _terminate_process(proc: subprocess.Popen[bytes]) -> str | None:
+    """Terminate the POSIX process group, escalating even if its leader exits.
+
+    Returns a diagnostic message if termination or reaping fails; returns ``None``
+    when the child and its process group have exited or been reaped.
+    """
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                return "Failed to terminate or reap mocked subprocess."
+        return None
+
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
     except OSError:
@@ -525,7 +609,7 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
     grace_deadline = time.monotonic() + 0.5
     while time.monotonic() < grace_deadline:
         try:
-            os.killpg(proc.pid, 0)
+            os.killpg(pid, 0)
         except ProcessLookupError:
             break
         except OSError:
@@ -540,16 +624,25 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
             time.sleep(0.01)
 
     # Always escalate the group, not only when the direct child timed out.
+    killpg_error: OSError | None = None
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
         pass
+    except OSError as exc:
+        killpg_error = exc
 
     if proc.poll() is None:
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
-            pass
+            return f"Child process {pid} survived SIGKILL wait timeout."
+
+    if proc.poll() is None:
+        return f"Child process {pid} could not be reaped."
+    if killpg_error is not None:
+        return f"Process group {pid} SIGKILL failed: {killpg_error}"
+    return None
 
 
 def run_tool_command(
@@ -575,15 +668,17 @@ def run_tool_command(
         if not isinstance(arg, str) or not arg or "\x00" in arg:
             raise ValueError("All command arguments must be non-empty strings without NUL bytes.")
 
-    if isinstance(timeout, bool) or not (_MIN_SCAN_TIMEOUT <= float(timeout) <= _MAX_SCAN_TIMEOUT):
+    if type(approval) is not ExecutionApproval:
+        raise ApprovalRequiredError("A typed, request-bound execution approval is required.")
+
+    min_timeout = _MIN_REMAINING_TIMEOUT if getattr(approval, "_allow_subsecond", False) else _MIN_SCAN_TIMEOUT
+    if isinstance(timeout, bool) or not (min_timeout <= float(timeout) <= _MAX_SCAN_TIMEOUT):
         raise ValueError(
-            f"Timeout must be between {_MIN_SCAN_TIMEOUT} and {_MAX_SCAN_TIMEOUT} seconds."
+            f"Timeout must be between {min_timeout} and {_MAX_SCAN_TIMEOUT} seconds."
         )
     if isinstance(max_output_bytes, bool) or not (_MIN_OUTPUT_BYTES <= int(max_output_bytes) <= 10_000_000):
         raise ValueError("max_output_bytes must be between 1024 and 10000000 bytes.")
 
-    if type(approval) is not ExecutionApproval:
-        raise ApprovalRequiredError("A typed, request-bound execution approval is required.")
     approval.consume(
         cmd,
         timeout=float(timeout),
@@ -598,6 +693,8 @@ def run_tool_command(
         stderr=subprocess.PIPE,
         shell=False,
         start_new_session=True,
+        env=_sanitized_subprocess_env(),
+        cwd=tempfile.gettempdir(),
     )
 
     sel: selectors.BaseSelector | None = None
@@ -606,14 +703,15 @@ def run_tool_command(
     deadline = time.monotonic() + float(timeout)
 
     process_completed = False
-    process_terminated = False
+    cleanup_error: str | None = None
 
-    def terminate_group() -> None:
-        nonlocal process_terminated
-        if not process_terminated:
-            _terminate_process(proc)
-            process_terminated = True
+    def terminate_group() -> str | None:
+        nonlocal cleanup_error
+        if cleanup_error is None:
+            cleanup_error = _terminate_process(proc)
+        return cleanup_error
 
+    raised_exc: BaseException | None = None
     try:
         sel = selectors.DefaultSelector()
         if proc.stdout is not None:
@@ -683,9 +781,18 @@ def run_tool_command(
             stdout=bytes(stdout_buf),
             stderr=bytes(stderr_buf),
         )
+    except BaseException as exc:
+        raised_exc = exc
+        raise
     finally:
         if not process_completed:
-            terminate_group()
+            err = terminate_group()
+            if err is not None:
+                if raised_exc is not None:
+                    setattr(raised_exc, "cleanup_error", err)
+                    warnings.warn(err, RuntimeWarning, stacklevel=2)
+                else:
+                    raise ProcessCleanupError(err)
         if sel is not None:
             sel.close()
         for pipe in (proc.stdout, proc.stderr):
@@ -700,6 +807,7 @@ __all__ = [
     "ApprovalRequiredError",
     "CommandResult",
     "OutputLimitExceededError",
+    "ProcessCleanupError",
     "ResolverFn",
     "ScanCancelledError",
     "ScanTimeoutError",

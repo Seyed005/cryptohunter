@@ -884,3 +884,48 @@ def test_cli_active_masscan_fails_before_approval_or_launch(monkeypatch, capsys,
     assert main() == 1
     assert "privileged broker" in capsys.readouterr().err
     assert launched == []
+
+
+def test_parser_records_provenance_and_detects_modified_raw_digest():
+    import hashlib
+    import uuid
+
+    raw = json.dumps(MASSCAN_SAMPLE).encode("utf-8")
+    parsed = parse_masscan_json(
+        raw,
+        scan_id="scan-prov-1",
+        target="approved-scope",
+        authorization_id="approval-1",
+        approved_addresses=["93.184.216.34", "2606:2800:220:1::1"],
+        approved_ports=[("tcp", 80, 80), ("tcp", 443, 443), ("udp", 53, 53)],
+    )
+    prov = parsed["provenance"]
+    uuid.UUID(prov["evidence_id"])
+    assert prov["source_integration"] == "masscan_parser"
+    assert prov["source_tool"] == "masscan"
+    assert prov["collection_timestamp"].endswith("Z")
+    assert prov["source_output_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert prov["collection_status"] == "parsed"
+    assert prov["validation_status"] == "validated_against_approved_plan"
+    assert prov["immutable_storage"] is False
+
+    modified = json.dumps([{**MASSCAN_SAMPLE[0], "ip": "93.184.216.34"}]).encode("utf-8")
+    parsed_mod = parse_masscan_json(
+        modified,
+        scan_id="scan-prov-1",
+        target="approved-scope",
+        authorization_id="approval-1",
+        approved_addresses=["93.184.216.34"],
+        approved_ports=[("tcp", 80, 80), ("udp", 53, 53)],
+    )
+    assert parsed_mod["provenance"]["source_output_sha256"] != prov["source_output_sha256"]
+
+
+def test_masscan_ipv4_mapped_link_local_cidr_is_rejected(fake_masscan):
+    with pytest.raises(ValueError):
+        make_plan(
+            fake_masscan,
+            targets=["::ffff:169.254.0.0/120"],
+            allowed_scopes=["::ffff:169.254.0.0/112"],
+            allow_private=True,
+        )

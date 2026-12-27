@@ -788,3 +788,212 @@ def test_parse_nmap_xml_multiple_addresses_and_malformed_inputs():
 
     with pytest.raises(ValueError, match="exceeds limit"):
         parse_nmap_xml(SAMPLE_NMAP_XML, max_bytes=50)
+
+
+def test_ipv4_mapped_ipv6_link_local_and_reserved_cidrs_are_always_blocked():
+    for cidr in (
+        "::ffff:169.254.0.0/120",
+        "::ffff:169.254.0.0/112",
+        "::ffff:0.0.0.0/104",
+        "::ffff:224.0.0.0/100",
+        "::ffff:240.0.0.0/100",
+        "fe80::/120",
+        "ff00::/120",
+    ):
+        with pytest.raises(ValueError):
+            validate_scan_target(cidr, allow_private=True, allowed_scopes=[cidr])
+
+    # Spanning ::ffff:0:0/96 from a broader prefix is also blocked.
+    with pytest.raises(ValueError):
+        validate_scan_target("::ffff:0.0.0.0/96", allow_private=True, allowed_scopes=["::ffff:0.0.0.0/96"])
+
+    # Private IPv4-mapped CIDR requires both allow_private=True and matching scope.
+    with pytest.raises(ValueError):
+        validate_scan_target("::ffff:10.0.0.0/120", allow_private=False, allowed_scopes=["::ffff:10.0.0.0/120"])
+    mapped_priv = validate_scan_target(
+        "::ffff:10.0.0.0/120",
+        allow_private=True,
+        allowed_scopes=["10.0.0.0/24"],
+    )
+    assert mapped_priv.is_private is True
+    assert mapped_priv.pinned_targets == ("::ffff:10.0.0.0/120",)
+
+
+def test_nmap_executable_validation_rejects_untrusted_paths(tmp_path):
+    non_exec = tmp_path / "nmap"
+    non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+    non_exec.chmod(0o600)
+
+    subdir = tmp_path / "dir_case"
+    subdir.mkdir()
+    dir_nmap = subdir / "nmap"
+    dir_nmap.mkdir()
+
+    for bad_exe, expected_exc in (
+        ("relative/nmap", ValueError),
+        ("./nmap", ValueError),
+        ("/usr/../usr/bin/nmap", ValueError),
+        ("/bin/sh", ValueError),
+        ("/usr/bin/nmap\n", ValueError),
+        (str(non_exec), FileNotFoundError),
+        (str(dir_nmap), FileNotFoundError),
+    ):
+        with pytest.raises(expected_exc):
+            run_nmap_scan(
+                "93.184.216.34",
+                allowed_scopes=["93.184.216.34/32"],
+                which_fn=lambda _n, exe=bad_exe: exe,
+                approval_callback=lambda _req: (_ for _ in ()).throw(AssertionError("Must fail before approval")),
+            )
+
+
+def test_subprocess_receives_sanitized_environment_and_controlled_cwd(monkeypatch):
+    import tempfile
+
+    monkeypatch.setenv("CRYPTOHUNTER_TEST_SECRET", "super-secret-value")
+    command = [
+        sys.executable,
+        "-c",
+        "import json, os; print(json.dumps({'has_secret': 'CRYPTOHUNTER_TEST_SECRET' in os.environ, 'lc': os.environ.get('LC_ALL'), 'cwd': os.getcwd()}))",
+    ]
+    result = run_tool_command(
+        command,
+        timeout=5.0,
+        max_output_bytes=4096,
+        approval=_execution_approval(command, timeout=5.0),
+        approval_context_digest="test-request",
+    )
+    payload = json.loads(result.stdout.decode("utf-8"))
+    assert payload["has_secret"] is False
+    assert payload["lc"] == "C"
+    assert os.path.realpath(payload["cwd"]) == os.path.realpath(tempfile.gettempdir())
+
+
+def test_dual_stack_nmap_honors_one_second_budget_and_preserves_partial_on_error(monkeypatch):
+    import app.integrations.nmap_adapter as na
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run_ok(argv, **kwargs):
+        calls.append(tuple(argv))
+        time.sleep(0.05)
+        addr = argv[-1]
+        xml = f'<nmaprun scanner="nmap"><host><status state="up"/><address addr="{addr}" addrtype="ipv4"/></host></nmaprun>'
+        return CommandResult(tuple(argv), 0, xml.encode("utf-8"), b"")
+
+    monkeypatch.setattr(na, "run_tool_command", fake_run_ok)
+    res = run_nmap_scan(
+        "dual.example",
+        timeout=1.0,
+        allowed_scopes=["93.184.216.34/32", "2606:2800:220:1::1/128"],
+        which_fn=lambda _n: "/usr/bin/nmap",
+        resolver_fn=lambda _h: ["93.184.216.34", "2606:2800:220:1::1"],
+        approval_callback=lambda _req: True,
+    )
+    assert len(calls) == 2
+    assert res["scan"]["summary"]["hosts_total"] == 2
+
+    def fake_run_partial_fail(argv, **kwargs):
+        if "-6" in argv:
+            raise ScanTimeoutError("IPv6 leg timed out")
+        xml = '<nmaprun scanner="nmap"><host><status state="up"/><address addr="93.184.216.34" addrtype="ipv4"/></host></nmaprun>'
+        return CommandResult(tuple(argv), 0, xml.encode("utf-8"), b"")
+
+    monkeypatch.setattr(na, "run_tool_command", fake_run_partial_fail)
+    with pytest.raises(ScanTimeoutError) as exc_info:
+        run_nmap_scan(
+            "dual.example",
+            timeout=5.0,
+            allowed_scopes=["93.184.216.34/32", "2606:2800:220:1::1/128"],
+            which_fn=lambda _n: "/usr/bin/nmap",
+            resolver_fn=lambda _h: ["93.184.216.34", "2606:2800:220:1::1"],
+            approval_callback=lambda _req: True,
+        )
+    partial = getattr(exc_info.value, "partial_scan", None)
+    assert partial is not None
+    assert partial["hosts"][0]["addresses"][0]["addr"] == "93.184.216.34"
+
+
+def test_cleanup_failure_is_recorded_on_timeout(monkeypatch):
+    import app.integrations.safety as safety
+
+    _patch_popen_output(monkeypatch, b"")
+    monkeypatch.setattr(safety, "_terminate_process", lambda _proc: "Child process survived SIGKILL")
+    command = [sys.executable, "-c", "pass"]
+
+    class _NeverClosePopen:
+        def __init__(self, argv, **kwargs) -> None:
+            r, w = os.pipe()
+            self._w = w
+            self.stdout = os.fdopen(r, "rb")
+            self.stderr = os.fdopen(os.pipe()[0], "rb")
+            self.pid = 999999
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _NeverClosePopen)
+    with pytest.warns(RuntimeWarning, match="survived SIGKILL"), pytest.raises(ScanTimeoutError) as exc_info:
+        run_tool_command(
+            command,
+            timeout=1.0,
+            max_output_bytes=4096,
+            approval=_execution_approval(command, timeout=1.0),
+            approval_context_digest="test-request",
+        )
+    assert "survived SIGKILL" in getattr(exc_info.value, "cleanup_error", "")
+
+
+def test_nmap_scan_records_evidence_provenance_and_sha256(monkeypatch):
+    import hashlib
+    import uuid
+
+    raw_xml = SAMPLE_NMAP_XML.encode("utf-8")
+    _patch_popen_output(monkeypatch, raw_xml)
+    seen_requests = []
+
+    def approve(req):
+        seen_requests.append(req)
+        return True
+
+    res = run_nmap_scan(
+        "192.168.1.10",
+        allowed_scopes=["192.168.1.0/24"],
+        allow_private=True,
+        which_fn=lambda _n: "/usr/bin/nmap",
+        approval_callback=approve,
+    )
+    prov = res["provenance"]
+    uuid.UUID(prov["evidence_id"])
+    assert prov["source_integration"] == "nmap_adapter"
+    assert prov["source_tool"] == "nmap"
+    assert prov["collection_timestamp"].endswith("Z")
+    assert prov["request_digest"] == seen_requests[0].fingerprint()
+    assert prov["source_output_sha256"] == hashlib.sha256(raw_xml).hexdigest()
+    assert prov["command_outputs_sha256"] == [hashlib.sha256(raw_xml).hexdigest()]
+    assert prov["collection_status"] == "completed"
+    assert prov["immutable_storage"] is False
+
+
+def test_parse_nmap_xml_enforces_depth_strict_utf8_and_control_char_guards():
+    deep_xml = "<nmaprun>" + ("<a>" * 65) + ("</a>" * 65) + "</nmaprun>"
+    with pytest.raises(ValueError, match="depth"):
+        parse_nmap_xml(deep_xml)
+
+    lone_surrogate = '<nmaprun scanner="nmap"><host><status state="up"/><address addr="93.184.216.34\ud800" addrtype="ipv4"/></host></nmaprun>'
+    with pytest.raises(ValueError, match="Unicode"):
+        parse_nmap_xml(lone_surrogate)
+
+    ctrl_addr = '<nmaprun scanner="nmap"><host><status state="up"/><address addr="93.184.216.34&#10;evil" addrtype="ipv4"/></host></nmaprun>'
+    with pytest.raises(ValueError, match="control"):
+        parse_nmap_xml(ctrl_addr)
+
+    long_addr = '<nmaprun scanner="nmap"><host><status state="up"/><address addr="' + ("a" * 513) + '" addrtype="ipv4"/></host></nmaprun>'
+    with pytest.raises(ValueError, match="exceeds"):
+        parse_nmap_xml(long_addr)
+
+    with pytest.raises(ValueError, match="str or bytes"):
+        parse_nmap_xml(12345)  # type: ignore[arg-type]
